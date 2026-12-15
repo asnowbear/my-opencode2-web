@@ -75,9 +75,9 @@ OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`a
 
 文本、思考、工具和 shell 的权威记录是 OpenCode 的消息，不是 Harbor。转发只为了让开着的页面不用轮询。`GET /api/chats/:id/messages` 按时间正序向 OpenCode 要一页，`cursor` 原样往下传。
 
-内部总线在 `apps/api/src/bus.ts`，只活在这个 API 进程的内存里。帧的形状是 `{ seq, chatId, type, payload }`。`seq` 目前恒为 `null`。WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], afterSeq? }`，服务端据此过滤；`afterSeq` 现在没有回放实现。一个订阅者连续积压超过 200 帧就关掉连接（close 1013）。非法的 hello 用 1008 关掉。
+内部总线在 `apps/api/src/bus.ts`，只活在这个 API 进程的内存里。帧的形状是 `{ seq, chatId, type, payload }`。`seq` 从 1 起在本进程内单调递增，不写进 Postgres。最近 2000 帧留在内存里供补放。
 
-因此：刷新页面靠 HTTP 把转录和 `run_state` 补齐；WebSocket 断线期间的增量会丢，不会补。这是 HC-1 的边界，补回放时再给 `seq` 赋值，不要另做一套消息表。
+WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], afterSeq? }`。`afterSeq` 缺省或为 `0` 表示页面没有游标，不补历史，之后只推新帧。大于 0、且内存里还留着紧接着的帧时，按 `seq` 补上这些聊天错过的帧。补不上时（`afterSeq` 超过本进程的序号，或需要的帧已经被挤出内存，包括订阅者曾因积压超过 200 帧被 1013 关掉后又落得太远）服务端先发 `{ seq, chatId: null, type: "gap", payload: { afterSeq } }`，然后继续推新帧。`seq` 是页面应接上的游标。页面收到 `gap` 就丢掉内存里的增量，重新拉 `GET /api/chats/:id/messages`。转录以消息列表为准，不把补放当成另一份记录。非法的 hello 用 1008 关掉。
 
 ## HTTP
 
@@ -87,7 +87,7 @@ OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`a
 - `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。
 - `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
 - `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
-- `GET /api/chats/:id`：聊天行，外加 `pending: []`。这个空数组是给还没进转录的排队消息留的。
+- `GET /api/chats/:id`：聊天行，外加 `pending`。里面是 `prompt_accepts` 里 `delivery=queue`、`status=accepted`、且还没出现在 OpenCode 消息列表中的发送。每项是 `{ clientId, opencodeMessageId, text }`。正文不另存；inbox 里还能读到时带上 `text`，否则 `text` 为 null。
 - `POST /api/chats/:id/interrupt`：`session.interrupt({ resume: false })`，聊天改为 `idle`，outcome `interrupted`。
 - `POST /api/chats/:id/agent`、`POST /api/chats/:id/model`：切换并写回聊天行，成功是 204。
 
@@ -99,9 +99,9 @@ OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`a
 
 `apps/web` 用 TanStack Router 和 TanStack Query。路由是 `/`、`/w/$workspaceId`、`/w/$workspaceId/c/$chatId`。
 
-打开一条聊天时拉消息列表，并让 WebSocket 订阅这个 `chatId`。增量先写进内存里的 stream，消息列表里已经有同一条助手消息时，用 stream 盖住正文和思考，避免闪一下空内容。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。
+打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
 
-右栏的工具列表只来自这一次连接里收到的 `tool` 帧，刷新后不再从历史重建。历史里的工具显示在转录的助手消息下面。
+右栏的工具列表只来自这一次连接里收到的 `tool` 帧，包括补放还留在内存里的帧。刷新后如果游标接不上，不从消息里的 tool part 重建。历史里的工具显示在转录的助手消息下面。
 
 ## 不要打破的决定
 

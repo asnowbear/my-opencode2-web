@@ -38,7 +38,7 @@ agent 和模型的下拉框只列出 OpenCode 返回的、未隐藏且 mode 为 
 
 `outcome` 只表达上一轮怎么结束：`succeeded`、`failed`、`interrupted`。新的一轮开始时清掉。
 
-页面合上之后，执行仍在 API 监督的 OpenCode 进程里继续。再打开时，转录从 OpenCode 的消息列表读，运行状态从 `chats` 读。实时增量只在页面连着 WebSocket 时送达。
+页面合上之后，执行仍在 API 监督的 OpenCode 进程里继续。再打开时，转录从 OpenCode 的消息列表读，运行状态从 `chats` 读，还没进列表的 queue 从 `pending` 读。页面还拿着游标、并且内存里留着断线期间的帧时，WebSocket 把这些帧补上；补不上就重新拉消息列表。实时增量不写进 Postgres，也不靠轮询代替 WebSocket。
 
 ## 发送
 

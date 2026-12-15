@@ -5,8 +5,33 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { harborApi, type Chat, type RunState, type TranscriptMessage } from "@/lib/api";
+import { applyTextFrame, mergeLiveText, type LiveText } from "@/lib/live";
 
 type LiveTool = { id: string; name?: string; status: string };
+
+const LIVE_KEY = "harbor.live";
+
+function loadLive(): { seq: number; texts: Record<string, LiveText> } {
+  try {
+    const raw = sessionStorage.getItem(LIVE_KEY);
+    if (!raw) return { seq: 0, texts: {} };
+    const parsed = JSON.parse(raw) as { seq?: unknown; texts?: Record<string, LiveText> };
+    const seq = typeof parsed.seq === "number" && Number.isInteger(parsed.seq) && parsed.seq > 0 ? parsed.seq : 0;
+    const texts = parsed.texts && typeof parsed.texts === "object" ? parsed.texts : {};
+    return { seq, texts };
+  } catch {
+    return { seq: 0, texts: {} };
+  }
+}
+
+function saveLive(seq: number, texts: Record<string, LiveText>) {
+  try {
+    const entries = Object.entries(texts).slice(-30);
+    sessionStorage.setItem(LIVE_KEY, JSON.stringify({ seq, texts: Object.fromEntries(entries) }));
+  } catch {
+    // the transcript still comes from the message list
+  }
+}
 
 const runLabel: Record<RunState, string> = {
   idle: "空闲",
@@ -29,64 +54,115 @@ export function WorkspaceScreen() {
     enabled: Boolean(workspaceId),
     refetchInterval: 3000,
   });
+  const restored = useRef<ReturnType<typeof loadLive> | null>(null);
+  if (restored.current === null) restored.current = loadLive();
+  const lastSeq = useRef(restored.current.seq);
+  const [texts, setTexts] = useState<Record<string, LiveText>>(restored.current.texts);
+  const textsRef = useRef(texts);
   const [tools, setTools] = useState<LiveTool[]>([]);
-  const [stream, setStream] = useState<Record<string, { text: string; reasoning: string }>>({});
+  const chatIdRef = useRef(params.chatId);
+  chatIdRef.current = params.chatId;
   const chatIds = chats.data?.map((chat) => chat.id).join(",") ?? "";
 
   useEffect(() => {
     setTools([]);
-    setStream({});
   }, [params.chatId]);
 
   useEffect(() => {
     if (!workspaceId || !chatIds) return;
-    const protocol = location.protocol === "https:" ? "wss" : "ws";
-    const socket = new WebSocket(`${protocol}://${location.host}/api/ws`);
-    const ids = chatIds.split(",");
-    socket.onopen = () => socket.send(JSON.stringify({ chats: ids, afterSeq: 0 }));
-    socket.onmessage = (event) => {
-      const frame = JSON.parse(String(event.data)) as {
-        chatId: string | null;
-        type: string;
-        payload: {
-          runState?: RunState;
-          outcome?: string | null;
-          assistantMessageID?: string;
-          delta?: string;
-          text?: string;
-          id?: string;
-          name?: string;
-          status?: string;
-        };
+    let closed = false;
+    let socket: WebSocket | null = null;
+    let retry = 0;
+    let timer = 0;
+    const ids = chatIds.split(",").filter(Boolean);
+    const connect = () => {
+      if (closed) return;
+      const protocol = location.protocol === "https:" ? "wss" : "ws";
+      socket = new WebSocket(`${protocol}://${location.host}/api/ws`);
+      socket.onopen = () => {
+        if (closed) return;
+        retry = 0;
+        socket?.send(JSON.stringify({ chats: ids, afterSeq: lastSeq.current }));
       };
-      if (frame.type === "run_state" && frame.chatId) {
-        queryClient.setQueryData<Chat[]>(["chats", workspaceId], (current) =>
-          current?.map((chat) =>
-            chat.id === frame.chatId ? { ...chat, runState: frame.payload.runState ?? chat.runState, outcome: frame.payload.outcome ?? chat.outcome } : chat,
-          ),
-        );
-      }
-      if (frame.chatId !== params.chatId) return;
-      if ((frame.type === "text.delta" || frame.type === "text.ended" || frame.type === "reasoning.delta") && frame.payload.assistantMessageID) {
-        const id = frame.payload.assistantMessageID;
-        setStream((current) => {
-          const prev = current[id] ?? { text: "", reasoning: "" };
-          if (frame.type === "text.delta") return { ...current, [id]: { ...prev, text: prev.text + (frame.payload.delta ?? "") } };
-          if (frame.type === "text.ended") return { ...current, [id]: { ...prev, text: frame.payload.text ?? prev.text } };
-          return { ...current, [id]: { ...prev, reasoning: prev.reasoning + (frame.payload.delta ?? "") } };
-        });
-        if (frame.type === "text.ended") void queryClient.invalidateQueries({ queryKey: ["messages", params.chatId] });
-      }
-      if (frame.type === "tool" && frame.payload.id) {
-        setTools((current) => {
-          const next = current.filter((tool) => tool.id !== frame.payload.id);
-          next.push({ id: frame.payload.id!, name: frame.payload.name, status: frame.payload.status ?? "streaming" });
-          return next.slice(-8);
-        });
-      }
+      socket.onmessage = (event) => {
+        if (closed) return;
+        const frame = JSON.parse(String(event.data)) as {
+          seq?: number;
+          chatId: string | null;
+          type: string;
+          payload: {
+            runState?: RunState;
+            outcome?: string | null;
+            assistantMessageID?: string;
+            delta?: string;
+            text?: string;
+            id?: string;
+            name?: string;
+            status?: string;
+            afterSeq?: number;
+          };
+        };
+        if (frame.type === "gap") {
+          lastSeq.current = typeof frame.seq === "number" ? frame.seq : 0;
+          textsRef.current = {};
+          setTexts({});
+          setTools([]);
+          saveLive(lastSeq.current, {});
+          void queryClient.invalidateQueries({ queryKey: ["messages"] });
+          void queryClient.invalidateQueries({ queryKey: ["chat"] });
+          return;
+        }
+        if (typeof frame.seq === "number") {
+          if (frame.seq <= lastSeq.current) return;
+          lastSeq.current = frame.seq;
+        }
+        if (frame.type === "run_state" && frame.chatId) {
+          queryClient.setQueryData<Chat[]>(["chats", workspaceId], (current) =>
+            current?.map((chat) =>
+              chat.id === frame.chatId ? { ...chat, runState: frame.payload.runState ?? chat.runState, outcome: frame.payload.outcome ?? chat.outcome } : chat,
+            ),
+          );
+          if (frame.payload.runState && frame.payload.runState !== "running") {
+            void queryClient.invalidateQueries({ queryKey: ["messages", frame.chatId] });
+            void queryClient.invalidateQueries({ queryKey: ["chat", frame.chatId] });
+          }
+        }
+        if (
+          frame.chatId &&
+          (frame.type === "text.delta" || frame.type === "text.ended" || frame.type === "reasoning.delta")
+        ) {
+          const next = applyTextFrame(textsRef.current, {
+            chatId: frame.chatId,
+            type: frame.type,
+            payload: frame.payload,
+          });
+          textsRef.current = next;
+          setTexts(next);
+          saveLive(lastSeq.current, next);
+          if (frame.type === "text.ended") void queryClient.invalidateQueries({ queryKey: ["messages", frame.chatId] });
+        }
+        if (frame.type === "tool" && frame.chatId === chatIdRef.current && frame.payload.id) {
+          setTools((current) => {
+            const next = current.filter((tool) => tool.id !== frame.payload.id);
+            next.push({ id: frame.payload.id!, name: frame.payload.name, status: frame.payload.status ?? "streaming" });
+            return next.slice(-8);
+          });
+        }
+      };
+      socket.onclose = () => {
+        if (closed) return;
+        const delay = Math.min(1000 * 2 ** retry, 5000);
+        retry += 1;
+        timer = window.setTimeout(connect, delay);
+      };
     };
-    return () => socket.close();
-  }, [workspaceId, chatIds, params.chatId, queryClient]);
+    connect();
+    return () => {
+      closed = true;
+      window.clearTimeout(timer);
+      socket?.close();
+    };
+  }, [workspaceId, chatIds, queryClient]);
 
   const createChat = useMutation({
     mutationFn: () => harborApi.createChat(workspaceId!),
@@ -137,7 +213,7 @@ export function WorkspaceScreen() {
       </aside>
       <section className="min-w-0">
         {active ? (
-          <Conversation key={active.id} chat={active} workspaceId={workspaceId} stream={stream} />
+          <Conversation key={active.id} chat={active} workspaceId={workspaceId} texts={texts} />
         ) : (
           <div className="grid h-full place-items-center text-sm text-muted-foreground">选择一条聊天，或新建一条。</div>
         )}
@@ -161,9 +237,10 @@ export function WorkspaceScreen() {
   );
 }
 
-function Conversation({ chat, workspaceId, stream }: { chat: Chat; workspaceId: string; stream: Record<string, { text: string; reasoning: string }> }) {
+function Conversation({ chat, workspaceId, texts }: { chat: Chat; workspaceId: string; texts: Record<string, LiveText> }) {
   const queryClient = useQueryClient();
-  const messages = useQuery({ queryKey: ["messages", chat.id], queryFn: () => harborApi.messages(chat.id), refetchInterval: 4000 });
+  const messages = useQuery({ queryKey: ["messages", chat.id], queryFn: () => harborApi.messages(chat.id) });
+  const detail = useQuery({ queryKey: ["chat", chat.id], queryFn: () => harborApi.chat(chat.id) });
   const agents = useQuery({ queryKey: ["agents", workspaceId], queryFn: () => harborApi.agents(workspaceId) });
   const models = useQuery({ queryKey: ["models", workspaceId], queryFn: () => harborApi.models(workspaceId) });
   const [text, setText] = useState("");
@@ -175,12 +252,21 @@ function Conversation({ chat, workspaceId, stream }: { chat: Chat; workspaceId: 
     const seen = new Set(
       (messages.data?.data ?? []).filter((message) => message.type === "user").map((message) => message.metadata?.harborClientId),
     );
-    return pending.filter((item) => !seen.has(item.clientId));
-  }, [messages.data, pending]);
+    const merged = new Map<string, { clientId: string; text: string; failed?: boolean }>();
+    for (const item of detail.data?.pending ?? []) {
+      if (seen.has(item.clientId)) continue;
+      merged.set(item.clientId, { clientId: item.clientId, text: item.text ?? "排队中" });
+    }
+    for (const item of pending) {
+      if (seen.has(item.clientId)) continue;
+      merged.set(item.clientId, item);
+    }
+    return [...merged.values()];
+  }, [detail.data?.pending, messages.data, pending]);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
-  }, [messages.data, stream, visiblePending]);
+  }, [messages.data, texts, visiblePending]);
 
   async function send(delivery?: "steer" | "queue") {
     const value = text.trim();
@@ -192,6 +278,7 @@ function Conversation({ chat, workspaceId, stream }: { chat: Chat; workspaceId: 
       await harborApi.prompt(chat.id, { clientId, text: value, delivery: running ? delivery ?? "steer" : undefined });
       await queryClient.invalidateQueries({ queryKey: ["chats", workspaceId] });
       await queryClient.invalidateQueries({ queryKey: ["messages", chat.id] });
+      await queryClient.invalidateQueries({ queryKey: ["chat", chat.id] });
     } catch {
       setPending((current) => current.map((item) => (item.clientId === clientId ? { ...item, failed: true } : item)));
     }
@@ -236,10 +323,10 @@ function Conversation({ chat, workspaceId, stream }: { chat: Chat; workspaceId: 
       <ScrollArea className="min-h-0 flex-1">
         <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
           {messages.data?.data.map((message) => (
-            <MessageView key={message.id} message={message} stream={stream[message.id]} />
+            <MessageView key={message.id} message={message} live={texts[message.id]?.chatId === chat.id ? texts[message.id] : undefined} />
           ))}
-          {Object.entries(stream)
-            .filter(([id]) => !messages.data?.data.some((message) => message.id === id))
+          {Object.entries(texts)
+            .filter(([id, value]) => value.chatId === chat.id && !messages.data?.data.some((message) => message.id === id))
             .map(([id, value]) => (
               <AssistantBubble key={id} text={value.text} reasoning={value.reasoning} />
             ))}
@@ -294,13 +381,15 @@ function Conversation({ chat, workspaceId, stream }: { chat: Chat; workspaceId: 
   );
 }
 
-function MessageView({ message, stream }: { message: TranscriptMessage; stream?: { text: string; reasoning: string } }) {
+function MessageView({ message, live }: { message: TranscriptMessage; live?: LiveText }) {
   if (message.type === "user") {
     return <div className="ml-auto max-w-[80%] rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">{message.text}</div>;
   }
   if (message.type === "assistant") {
-    const text = stream?.text || message.content?.filter((part) => part.type === "text").map((part) => part.text ?? "").join("") || "";
-    const reasoning = stream?.reasoning || message.content?.filter((part) => part.type === "reasoning").map((part) => part.text ?? "").join("") || "";
+    const storedText = message.content?.filter((part) => part.type === "text").map((part) => part.text ?? "").join("") ?? "";
+    const storedReasoning = message.content?.filter((part) => part.type === "reasoning").map((part) => part.text ?? "").join("") ?? "";
+    const text = mergeLiveText(storedText, live?.text);
+    const reasoning = mergeLiveText(storedReasoning, live?.reasoning);
     const tools = message.content?.filter((part) => part.type === "tool") ?? [];
     return (
       <div className="max-w-[85%] space-y-2">

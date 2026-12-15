@@ -1,13 +1,14 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, ilike, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { DEV_USER_ID, chats, members, promptAccepts, workspaces } from "@harbor/db";
 import { isConflict, readFailure } from "@harbor/opencode";
-import { subscribe } from "./bus.js";
+import { attachChatSocket } from "./bus.js";
 import { db, sql } from "./db.js";
+import { pendingQueues } from "./pending.js";
 import { opencode, runtimeStatus } from "./runtime.js";
 
 const uuid = z.string().uuid();
@@ -102,7 +103,7 @@ export async function registerRoutes(app: FastifyInstance) {
   app.get("/api/chats/:id", async (request) => {
     const params = z.object({ id: uuid }).parse(request.params);
     const chat = await requireChat(params.id);
-    return { ...chat, pending: [] };
+    return { ...chat, pending: await pendingFor(chat) };
   });
 
   app.get("/api/chats/:id/messages", async (request) => {
@@ -232,23 +233,26 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.get("/api/ws", { websocket: true }, (socket) => {
-    const subscription = subscribe(
-      (frame) => {
-        socket.send(JSON.stringify(frame));
-        return socket.bufferedAmount;
-      },
-      () => socket.close(1013, "slow consumer"),
-    );
-    socket.on("message", (raw) => {
-      try {
-        const parsed = z.object({ chats: z.array(uuid), afterSeq: z.number().optional() }).parse(JSON.parse(String(raw)));
-        subscription.setChats(parsed.chats);
-      } catch {
-        socket.close(1008, "invalid hello");
-      }
-    });
-    socket.on("close", () => subscription.unsubscribe());
+    attachChatSocket(socket);
   });
+}
+
+async function pendingFor(chat: { id: string; opencodeSessionId: string }) {
+  const accepts = await db
+    .select({ id: promptAccepts.id, opencodeMessageId: promptAccepts.opencodeMessageId })
+    .from(promptAccepts)
+    .where(and(eq(promptAccepts.chatId, chat.id), eq(promptAccepts.delivery, "queue"), eq(promptAccepts.status, "accepted")))
+    .orderBy(asc(promptAccepts.createdAt));
+  if (accepts.length === 0) return [];
+  try {
+    const [marks, inbox] = await Promise.all([
+      opencode().listUserMarks(chat.opencodeSessionId),
+      opencode().listQueueInbox(chat.opencodeSessionId),
+    ]);
+    return pendingQueues(accepts, marks, inbox);
+  } catch {
+    return pendingQueues(accepts, { ids: new Set(), clientIds: new Set() }, []);
+  }
 }
 
 async function requireWorkspace(id: string) {

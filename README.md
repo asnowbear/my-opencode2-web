@@ -1,6 +1,6 @@
 # Harbor
 
-Cursor 形态的工作台，agent 循环由 OpenCode v2 执行。这一版是 HC-1：单人聊天、文本增量、切换 agent、停止。
+Cursor 形态的工作台，agent 循环由 OpenCode v2 执行。这一版做到 HC-2：单人聊天、文本增量、切换 agent、停止，以及合上页面再打开时接上同一轮。
 
 后续开发先看设计文档，再改代码：
 

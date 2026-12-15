@@ -18,15 +18,13 @@ HC-1 已经在 `main` 上。后面的切片沿着 [产品](product.md) 和 [架�
 
 ## HC-2 合上页面再打开，接上同一轮
 
-长程靠的是执行不跟着页面走。HC-1 已经做到执行继续、刷新后能从 OpenCode 读到转录、从 `chats.run_state` 读到状态。缺的是断线期间的增量补齐。
+已完成。执行仍然不跟着页面走。这一片补的是断线期间的增量。
 
-这一片只补实时通道：
+- 总线每一帧有单调递增的 `seq`。WebSocket hello 的 `afterSeq` 会补上还留在内存里的帧。
+- 序号接不上时发 `gap`。页面重新拉 `GET /api/chats/:id/messages`，不以补帧作为转录的来源。
+- `GET /api/chats/:id` 的 `pending` 是已接受、还没出现在消息列表里的 `queue` 发送。记录仍在 `prompt_accepts`，正文不另存。
 
-- 总线给每一帧递增的 `seq`。WebSocket 的 hello 已经接受 `afterSeq`，服务端要把它用起来，把错过的帧补上。
-- 补不上时（进程重启、订阅者曾经被当成慢消费者关掉），页面重新拉 `GET /api/chats/:id/messages`，不以补帧作为转录的来源。
-- `GET /api/chats/:id` 的 `pending` 填上已接受、但还没出现在消息列表里的 `queue` 发送。数据在 `prompt_accepts`，不要再存一份正文之外的队列。
-
-不引入轮询来代替 WebSocket，也不把 delta 写进 Postgres。
+不靠轮询代替 WebSocket，也不把 delta 写进 Postgres。
 
 ## HC-3 等你确认
 
