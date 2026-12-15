@@ -1,0 +1,75 @@
+# 开发切片
+
+HC-1 已经在 `main` 上。后面的切片沿着 [产品](product.md) 和 [架构](architecture.md) 里留好的位置做。每一片开始前先读那两篇里对应的约束；不要为了这一片新造会话、消息或运行状态。
+
+做完一片，用 `pnpm typecheck`，并且保持 `pnpm --filter @harbor/api check` 通过：同一个 `clientId` 发两次，仍然只有一条用户消息。
+
+## HC-1 单人聊天
+
+已完成。范围是一个人、一个 OpenCode 进程、页面开着时能看到文本增量。
+
+- 工作区、聊天、三栏界面、agent 和模型切换、停止。
+- 发送幂等、`steer` 与 `queue`。
+- 运行状态写入 `chats`，增量经内存总线和 WebSocket 推给当前订阅者。
+- 一轮结束时从最新助手消息回填 agent 和模型。
+- 验收脚本覆盖健康检查、创建、重复发送、停止后回到 `idle`。
+
+明确没做：登录、任务、设置界面、`needs_you`、断线补帧、diff、子聊天、多人。
+
+## HC-2 合上页面再打开，接上同一轮
+
+长程靠的是执行不跟着页面走。HC-1 已经做到执行继续、刷新后能从 OpenCode 读到转录、从 `chats.run_state` 读到状态。缺的是断线期间的增量补齐。
+
+这一片只补实时通道：
+
+- 总线给每一帧递增的 `seq`。WebSocket 的 hello 已经接受 `afterSeq`，服务端要把它用起来，把错过的帧补上。
+- 补不上时（进程重启、订阅者曾经被当成慢消费者关掉），页面重新拉 `GET /api/chats/:id/messages`，不以补帧作为转录的来源。
+- `GET /api/chats/:id` 的 `pending` 填上已接受、但还没出现在消息列表里的 `queue` 发送。数据在 `prompt_accepts`，不要再存一份正文之外的队列。
+
+不引入轮询来代替 WebSocket，也不把 delta 写进 Postgres。
+
+## HC-3 等你确认
+
+`needs_you` 表示这一轮停住，等人处理 OpenCode 的权限或提问。现在没有任何事件把它写上，界面上的「等你确认」到不了。
+
+- 订阅 OpenCode 里表示「等待许可」和「等待回答」的事件，映射到 `needs_you`。人提交决定后回到 `running`，这一轮结束时仍走现有的 succeeded、failed、interrupted。
+- 决定的内容留在 OpenCode。Harbor 只记录「正在等」和「等的是哪一类」，以便列表和右栏能显示。
+- 发送规则已经把 `needs_you` 当成还在跑：默认 steer，也可以 queue。不要在等待时另开一条聊天来回答。
+
+## HC-4 任务
+
+任务是人在工作台里跟踪的一件事，不是第二个 agent 循环。进度仍然来自那条聊天的 `run_state` 和 OpenCode 的工具事件。
+
+- 任务指向一个工作区和一条聊天。状态不要再发明一套与 `idle`、`running`、`needs_you`、`failed` 平行的执行状态；任务自己的字段只表达人是否把它标成完成或取消。
+- 左栏或单独的任务视图能在聊天跑着、页面换掉之后仍然列出它。
+- 右栏「这一轮」继续显示当前聊天的实时工具。刷新后若要看到工具历史，读消息里的 tool part，不从任务表重建工具参数。
+
+## HC-5 设置
+
+`settings` 的主键是 `(scope, scope_id, key)`，`scope` 只有 `user` 和 `workspace`。这一片补读写接口和设置页。
+
+- 值是 jsonb。新增 key 时在文档里写明归属 scope 和形状，不要把任意 JSON 散落在调用处。
+- 模型供应商的密钥仍然只放在 OpenCode。设置页可以说明「去 OpenCode 配置」，不能出现把密钥存进 `settings` 的输入框。
+- 工作区设置只有 `owner` 能改。`editor` 和 `viewer` 可以读到影响界面的那些项，读不到别人的 user scope。
+
+## HC-6 多人
+
+成员和角色已经在表里，写接口已经拒绝 `viewer`。这一片把「当前用户是谁」从 `DEV_USER_ID` 换成登录后的用户。
+
+- `requireMember` 继续用 404 隐藏不属于你的工作区，`viewer` 的写操作继续 403。
+- `prompt_accepts.actor_id` 记真正的发送者。转录里要能看出是谁发的；正文仍在 OpenCode 的 metadata（已经写了 `actorId`）。
+- 同一个工作区的两个人订阅同一条聊天时，沿用现有 WebSocket。总线是进程内的，多人在同一 API 进程里就够用。先不要为了协同拆成多个 OpenCode 进程。
+- 邀请和角色变更只改 `members`。不要另做一张权限表。
+
+## HC-7 子聊天
+
+`chats.parent_chat_id` 用来表示 OpenCode 拉起的子 session。父聊天被归档或删除时，子聊天怎么处理要在这一片写清楚，并和 OpenCode 的 session 生命周期对齐。
+
+在 HC-3 的等待和 HC-6 的发送者都稳定之前，不要做子聊天。子 session 如果在 Harbor 没有对应行，事件会被丢掉；这一片要决定哪些子 session 建行，哪些忽略。
+
+## 每片都要守住的验收
+
+- 重复提交同一个 `clientId` 不会多一条用户消息。
+- OpenCode 停掉时，相关聊天变为 `unavailable`，发送返回 502；它再起来后，这些聊天回到 `idle`，已经完成的转录还在。
+- 页面刷新后，运行状态、标题、agent、模型和下拉框的选中值与刷新前一致。
+- 仓库里不出现模型密钥、`.env` 或 OpenCode 的口令。样例只放在 `.env.example`。

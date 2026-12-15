@@ -1,0 +1,112 @@
+# 架构
+
+HC-1 是一个 pnpm workspace。`apps/api` 是 Fastify，`apps/web` 是 Vite + React，`packages/db` 是 Drizzle 和 PostgreSQL 16，`packages/opencode` 是 `@opencode/client` 的薄封装。Node 要求 22 及以上。
+
+API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，只绑 `127.0.0.1:4096`，口令来自 `OPENCODE_SERVER_PASSWORD`，请求用 `Basic opencode:<password>`。整个 API 进程共享这一个 OpenCode。工作区之间的隔离是 session 的 `location.directory`，不是多个 OpenCode 进程。
+
+## 进程
+
+`apps/api/src/index.ts` 在监听端口之前做三件事：跑迁移、注册路由、调用 `supervise()`。
+
+`supervise()` 负责 OpenCode 的生命周期。
+
+1. 启动前清掉已经占用 `OPENCODE_PORT` 的进程。做法是读 `/proc/net/tcp` 和 `/proc/net/tcp6` 里处于 listen 或 established 的 inode，再对上 `/proc/<pid>/fd`。不要改成按进程名去杀，避免误伤。
+2. 执行 `opencode serve --hostname 127.0.0.1 --port <OPENCODE_PORT>`。二进制默认从依赖里的 `@opencode/cli` 解析，可以用 `OPENCODE_BIN` 覆盖。
+3. 轮询 `/api` 的 server info，健康之后把 `unavailable` 的聊天收回 `idle`。
+4. 订阅 OpenCode 的 SSE，断线后隔一秒重连。
+5. 子进程退出或 health 失败时，把 `idle` 和 `running` 的聊天标成 `unavailable`，然后重新拉起。`location.shutdown` 把所有聊天标成 `unavailable`。`server.connected` 再把 `unavailable` 收回 `idle`。
+
+页面不监督 OpenCode。OpenCode 挂了，页面只看到 `unavailable`，以及发送和新建聊天返回 502 `{ error: "opencode", tag: "unavailable" }`。
+
+## 数据
+
+迁移在 `packages/db/drizzle/0001_init.sql`，类型在 `packages/db/src/schema.ts`。后续改表加新的迁移，不要改已经应用到库里的 `0001`。
+
+| 表 | 作用 |
+| --- | --- |
+| `users` | 人。HC-1 只种子了一行，`00000000-0000-4000-8000-000000000001`。 |
+| `workspaces` | 工作区。`root_path` 唯一，`slug` 唯一，`opencode_project_id` 在第一次成功创建 session 时记下。 |
+| `members` | 工作区和用户的关系。主键是 `(workspace_id, user_id)`。角色只有 `owner`、`editor`、`viewer`。 |
+| `chats` | 工作台里的一条聊天。`opencode_session_id` 唯一。列表索引是 `(workspace_id, archived_at, last_event_at desc)`。 |
+| `prompt_accepts` | 一次发送的接受记录。主键是浏览器传来的 `clientId`，另有唯一约束 `(chat_id, id)`。 |
+| `settings` | 按 `scope`（`user` 或 `workspace`）、`scope_id`、`key` 存 jsonb。HC-1 不读写。 |
+
+聊天上已经留好、但 HC-1 不写入业务含义的列：`parent_chat_id`、`archived_at`。`run_state` 的 `needs_you` 同样只在约束里，没有写入路径。
+
+删除工作区级联删除成员和聊天，删除聊天级联删除 `prompt_accepts`。OpenCode 那边的 session 不会跟着删。以后做删除，要单独决定 session 是否保留。
+
+## 发送只生效一次
+
+`POST /api/chats/:id/prompts` 的请求体：
+
+```json
+{ "clientId": "<uuid>", "text": "...", "delivery": "steer" | "queue", "agents": [{ "name": "..." }] }
+```
+
+`agents` 最多 8 个，原样传给 OpenCode，HC-1 的界面不填。
+
+处理顺序：
+
+1. 聊天必须属于当前用户所在的工作区，`viewer` 返回 403。
+2. 对 `chatId:clientId` 取 `pg_advisory_lock(hashtextextended(key, 0))`。锁在归还连接时用同一条连接解开。
+3. 已有 `accepted` 且已经写下 `opencode_message_id` 的记录：直接返回那条，不再调用 OpenCode。同一个 `clientId` 用在另一条聊天上返回 409 `client_id_reused`。
+4. 没有记录就先插入 `accepted`。聊天不在 `running` 或 `needs_you` 时，`delivery` 强制为 `prompt`，忽略调用方传来的 steer 或 queue。
+5. 调用 `session.prompt`。metadata 里带 `harborClientId` 和 `actorId`。成功后把 OpenCode 的消息 id 写回 `prompt_accepts`，聊天改为 `running`，没有标题时用文本前 80 字。
+6. OpenCode 返回 409、`ConflictError` 或 `SessionBusyError` 时，用 `harborClientId` 在 inbox 和最近的用户消息里找回那条，找回了就当作这次发送已经生效。找不到才把记录标成 `rejected` 并返回 502。
+
+验收脚本 `pnpm --filter @harbor/api check` 用同一个 `clientId` 发两次，断言只有一条用户消息。改发送路径时要保持这个结果。
+
+## 事件
+
+OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`apps/api/src/runtime.ts` 的 `apply` 落库或转发。没有对应聊天行的 session 直接丢掉，Harbor 不给 OpenCode 里凭空出现的 session 建聊天。
+
+| OpenCode 事件 | Harbor |
+| --- | --- |
+| `session.execution.started` | `run_state=running`，清 outcome 的动作在发送时已经做了 |
+| `session.execution.succeeded` | `idle`，outcome `succeeded`，并回填 agent 与模型 |
+| `session.execution.failed` | `failed`，outcome `failed`，并回填 agent 与模型 |
+| `session.execution.interrupted` | `idle`，outcome `interrupted` |
+| `session.idle` | 仅当当前已是 `running` 时改为 `idle`，不改 outcome |
+| `session.text.delta` / `text.ended` / `reasoning.delta` | 只转发，不落库 |
+| `session.tool.input.started` / `tool.success` / `tool.failed` | 转发为 `streaming` / `completed` / `error` |
+| `session.shell.started` / `shell.ended` | 转发 |
+| `session.agent.selected` / `session.model.selected` | 写聊天行 |
+| `session.renamed` | 写标题 |
+
+文本、思考、工具和 shell 的权威记录是 OpenCode 的消息，不是 Harbor。转发只为了让开着的页面不用轮询。`GET /api/chats/:id/messages` 按时间正序向 OpenCode 要一页，`cursor` 原样往下传。
+
+内部总线在 `apps/api/src/bus.ts`，只活在这个 API 进程的内存里。帧的形状是 `{ seq, chatId, type, payload }`。`seq` 目前恒为 `null`。WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], afterSeq? }`，服务端据此过滤；`afterSeq` 现在没有回放实现。一个订阅者连续积压超过 200 帧就关掉连接（close 1013）。非法的 hello 用 1008 关掉。
+
+因此：刷新页面靠 HTTP 把转录和 `run_state` 补齐；WebSocket 断线期间的增量会丢，不会补。这是 HC-1 的边界，补回放时再给 `seq` 赋值，不要另做一套消息表。
+
+## HTTP
+
+除了上面的发送和消息，路由是：
+
+- `GET /api/health`：进程在不在，以及 OpenCode 是否健康。
+- `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。
+- `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
+- `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
+- `GET /api/chats/:id`：聊天行，外加 `pending: []`。这个空数组是给还没进转录的排队消息留的。
+- `POST /api/chats/:id/interrupt`：`session.interrupt({ resume: false })`，聊天改为 `idle`，outcome `interrupted`。
+- `POST /api/chats/:id/agent`、`POST /api/chats/:id/model`：切换并写回聊天行，成功是 204。
+
+当前用户写死为 `DEV_USER_ID`。`requireMember` 找不到成员时返回 404，不暴露工作区是否存在。换成真正的登录时，只替换「当前用户是谁」，成员检查和 403 留在原地。
+
+请求体不合法返回 400 `{ error: "invalid_request", issues }`。`root_path` 不是绝对路径、目录不存在或不是目录，返回 400。
+
+## 页面
+
+`apps/web` 用 TanStack Router 和 TanStack Query。路由是 `/`、`/w/$workspaceId`、`/w/$workspaceId/c/$chatId`。
+
+打开一条聊天时拉消息列表，并让 WebSocket 订阅这个 `chatId`。增量先写进内存里的 stream，消息列表里已经有同一条助手消息时，用 stream 盖住正文和思考，避免闪一下空内容。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。
+
+右栏的工具列表只来自这一次连接里收到的 `tool` 帧，刷新后不再从历史重建。历史里的工具显示在转录的助手消息下面。
+
+## 不要打破的决定
+
+- 不在 Harbor 里保存消息正文、工具参数或模型密钥。
+- 不绕过 `clientId` 直接调用 `session.prompt`。
+- 不根据页面是否打开来决定一轮是否继续。
+- 不把一个工作区做成一个 OpenCode 进程，除非以后的切片明确改掉「一个 API 进程一个 serve」。
+- 不把 `needs_you`、归档、子聊天写成第二套状态；用已经在 `chats` 上的列。
