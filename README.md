@@ -2,6 +2,12 @@
 
 Cursor 形态的工作台，agent 循环由 OpenCode v2 执行。这一版是 HC-1：单人聊天、文本增量、切换 agent、停止。
 
+后续开发先看设计文档，再改代码：
+
+- [产品](docs/product.md)：工作台形态、运行状态、哪些能力属于 OpenCode。
+- [架构](docs/architecture.md)：进程、表、发送幂等、事件和现有 HTTP。
+- [开发切片](docs/roadmap.md)：HC-1 已完成的范围，以及后面每一片该接在哪。
+
 ## 运行
 
 需要 Node 22、pnpm、PostgreSQL 16，以及本机可执行的 OpenCode CLI（依赖里的 `@opencode/cli`）。
