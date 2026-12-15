@@ -1,0 +1,229 @@
+import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { OpenCode, type OpenCodeClient } from "@opencode/client";
+
+const require = createRequire(import.meta.url);
+
+const eventTypes = [
+  "location.shutdown",
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.idle",
+  "session.text.delta",
+  "session.text.ended",
+  "session.reasoning.delta",
+  "session.tool.input.started",
+  "session.tool.success",
+  "session.tool.failed",
+  "session.shell.started",
+  "session.shell.ended",
+  "session.agent.selected",
+  "session.model.selected",
+  "session.renamed",
+] as const;
+
+export type LiveEvent =
+  | { kind: "server.connected" }
+  | { kind: "location.shutdown" }
+  | {
+      kind: "run";
+      sessionID: string;
+      runState: "running" | "idle" | "failed";
+      outcome: "succeeded" | "failed" | "interrupted" | null;
+      setOutcome: boolean;
+      onlyIfRunning: boolean;
+    }
+  | { kind: "text.delta"; sessionID: string; assistantMessageID: string; delta: string }
+  | { kind: "text.ended"; sessionID: string; assistantMessageID: string; text: string }
+  | { kind: "reasoning.delta"; sessionID: string; assistantMessageID: string; delta: string }
+  | { kind: "tool"; sessionID: string; id: string; name?: string; status: "streaming" | "completed" | "error" }
+  | { kind: "shell"; sessionID: string; phase: "started" | "ended" }
+  | { kind: "agent"; sessionID: string; agent: string }
+  | { kind: "model"; sessionID: string; providerID: string; id: string }
+  | { kind: "renamed"; sessionID: string; title: string };
+
+export type OpencodeFailure = { tag?: string; status?: number; message: string };
+
+export function readFailure(error: unknown): OpencodeFailure {
+  if (!error || typeof error !== "object") return { message: String(error) };
+  const value = error as {
+    message?: string;
+    _tag?: string;
+    name?: string;
+    cause?: { status?: number };
+  };
+  const tag = value._tag ?? (value.name && value.name !== "Error" && value.name !== "ClientError" ? value.name : undefined);
+  return {
+    tag,
+    status: value.cause?.status,
+    message: value.message ?? "OpenCode request failed",
+  };
+}
+
+export function isConflict(failure: OpencodeFailure) {
+  return failure.status === 409 || failure.tag === "ConflictError" || failure.tag === "SessionBusyError";
+}
+
+export function resolveOpencodeBin(override?: string) {
+  if (override) return override;
+  const pkgJson = require.resolve("@opencode/cli/package.json");
+  const root = dirname(pkgJson);
+  const pkg = require(pkgJson) as { bin?: { opencode?: string } };
+  const binRel = pkg.bin?.opencode ?? "bin/opencode";
+  const candidates = [
+    join(root, binRel),
+    join(root, "bin", "opencode"),
+    join(root, "node_modules", "@opencode", "cli-linux-x64", "bin", "opencode"),
+  ];
+  const found = candidates.find((candidate) => existsSync(candidate));
+  if (!found) throw new Error(`OpenCode binary not found. Looked in ${candidates.join(", ")}`);
+  return found;
+}
+
+export function createClient(baseUrl: string, password: string): OpenCodeClient {
+  const basic = Buffer.from(`opencode:${password}`).toString("base64");
+  return OpenCode.make({
+    baseUrl,
+    headers: { authorization: `Basic ${basic}` },
+  });
+}
+
+type Metadata = { harborClientId?: string } | undefined;
+
+function clientIdOf(metadata: Metadata) {
+  return metadata?.harborClientId;
+}
+
+export function bindClient(client: OpenCodeClient) {
+  return {
+    info: () => client.server.info(),
+    createSession(input: { directory: string; agent?: string; model?: { id: string; providerID: string } }) {
+      return client.session.create({
+        location: { directory: input.directory },
+        agent: input.agent,
+        model: input.model,
+      });
+    },
+    getSession(sessionID: string) {
+      return client.session.get({ sessionID });
+    },
+    listMessages(sessionID: string, cursor?: string) {
+      return client.message.list({ sessionID, order: "asc", limit: 100, cursor });
+    },
+    listAgents(directory: string) {
+      return client.agent.list({ location: { directory } });
+    },
+    listModels(directory: string) {
+      return client.model.list({ location: { directory }, types: ["chat"] });
+    },
+    prompt(input: {
+      sessionID: string;
+      text: string;
+      clientId: string;
+      actorId: string;
+      delivery?: "steer" | "queue";
+      agents?: { name: string }[];
+    }) {
+      return client.session.prompt({
+        sessionID: input.sessionID,
+        text: input.text,
+        delivery: input.delivery,
+        agents: input.agents,
+        metadata: { harborClientId: input.clientId, actorId: input.actorId },
+      });
+    },
+    async findClientMessage(sessionID: string, clientId: string) {
+      const inbox = await client.session.inbox.list({ sessionID });
+      for (const item of inbox) {
+        if (item.type === "user" && clientIdOf(item.payload.metadata as Metadata) === clientId) return item.id;
+      }
+      const page = await client.message.list({ sessionID, type: "user", order: "desc", limit: 50 });
+      for (const message of page.data) {
+        if (message.type === "user" && clientIdOf(message.metadata as Metadata) === clientId) return message.id;
+      }
+      return null;
+    },
+    interrupt(sessionID: string) {
+      return client.session.interrupt({ sessionID, resume: false });
+    },
+    switchAgent(sessionID: string, agent: string) {
+      return client.session.switchAgent({ sessionID, agent });
+    },
+    switchModel(sessionID: string, model: { id: string; providerID: string; variant?: string }) {
+      return client.session.switchModel({ sessionID, model });
+    },
+    async *events(signal: AbortSignal): AsyncGenerator<LiveEvent> {
+      const stream = client.event.subscribe({ types: [...eventTypes] });
+      for await (const event of stream) {
+        if (signal.aborted) return;
+        const mapped = mapEvent(event as { type: string; data?: Record<string, unknown> });
+        if (mapped) yield mapped;
+      }
+    },
+  };
+}
+
+function mapEvent(event: { type: string; data?: Record<string, unknown> }): LiveEvent | null {
+  const data = event.data ?? {};
+  const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
+  switch (event.type) {
+    case "server.connected":
+      return { kind: "server.connected" };
+    case "location.shutdown":
+      return { kind: "location.shutdown" };
+    case "session.execution.started":
+      return { kind: "run", sessionID, runState: "running", outcome: null, setOutcome: false, onlyIfRunning: false };
+    case "session.execution.succeeded":
+      return { kind: "run", sessionID, runState: "idle", outcome: "succeeded", setOutcome: true, onlyIfRunning: false };
+    case "session.execution.failed":
+      return { kind: "run", sessionID, runState: "failed", outcome: "failed", setOutcome: true, onlyIfRunning: false };
+    case "session.execution.interrupted":
+      return { kind: "run", sessionID, runState: "idle", outcome: "interrupted", setOutcome: true, onlyIfRunning: false };
+    case "session.idle":
+      return { kind: "run", sessionID, runState: "idle", outcome: null, setOutcome: false, onlyIfRunning: true };
+    case "session.text.delta":
+      return {
+        kind: "text.delta",
+        sessionID,
+        assistantMessageID: String(data.assistantMessageID ?? ""),
+        delta: String(data.delta ?? ""),
+      };
+    case "session.text.ended":
+      return {
+        kind: "text.ended",
+        sessionID,
+        assistantMessageID: String(data.assistantMessageID ?? ""),
+        text: String(data.text ?? ""),
+      };
+    case "session.reasoning.delta":
+      return {
+        kind: "reasoning.delta",
+        sessionID,
+        assistantMessageID: String(data.assistantMessageID ?? ""),
+        delta: String(data.delta ?? ""),
+      };
+    case "session.tool.input.started":
+      return { kind: "tool", sessionID, id: String(data.id ?? ""), name: String(data.name ?? ""), status: "streaming" };
+    case "session.tool.success":
+      return { kind: "tool", sessionID, id: String(data.id ?? ""), status: "completed" };
+    case "session.tool.failed":
+      return { kind: "tool", sessionID, id: String(data.id ?? ""), status: "error" };
+    case "session.shell.started":
+      return { kind: "shell", sessionID, phase: "started" };
+    case "session.shell.ended":
+      return { kind: "shell", sessionID, phase: "ended" };
+    case "session.agent.selected":
+      return { kind: "agent", sessionID, agent: String(data.agent ?? "") };
+    case "session.model.selected": {
+      const model = data.model as { id?: string; providerID?: string } | undefined;
+      return { kind: "model", sessionID, providerID: model?.providerID ?? "", id: model?.id ?? "" };
+    }
+    case "session.renamed":
+      return { kind: "renamed", sessionID, title: String(data.title ?? "") };
+    default:
+      return null;
+  }
+}

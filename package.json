@@ -1,0 +1,13 @@
+{
+  "name": "harbor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @harbor/api --filter @harbor/web dev",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "check": "pnpm --filter @harbor/api check"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

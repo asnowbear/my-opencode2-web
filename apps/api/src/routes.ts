@@ -1,0 +1,313 @@
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { randomUUID } from "node:crypto";
+import { and, desc, eq, ilike, isNull } from "drizzle-orm";
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { DEV_USER_ID, chats, members, promptAccepts, workspaces } from "@harbor/db";
+import { isConflict, readFailure } from "@harbor/opencode";
+import { subscribe } from "./bus.js";
+import { db, sql } from "./db.js";
+import { opencode, runtimeStatus } from "./runtime.js";
+
+const uuid = z.string().uuid();
+
+export async function registerRoutes(app: FastifyInstance) {
+  app.get("/api/health", async () => ({ ok: true, opencode: runtimeStatus() }));
+
+  app.post("/api/workspaces", async (request, reply) => {
+    const body = z.object({ name: z.string().trim().min(1).max(80), rootPath: z.string().min(1) }).parse(request.body);
+    const rootPath = resolveRoot(body.rootPath);
+    const id = randomUUID();
+    const slug = await uniqueSlug(body.name);
+    const inserted = await db
+      .insert(workspaces)
+      .values({ id, name: body.name, slug, rootPath, createdBy: DEV_USER_ID })
+      .returning();
+    await db.insert(members).values({ workspaceId: id, userId: DEV_USER_ID, role: "owner" });
+    return reply.code(200).send(inserted[0]);
+  });
+
+  app.get("/api/workspaces", async () => {
+    return db
+      .select({
+        id: workspaces.id,
+        name: workspaces.name,
+        slug: workspaces.slug,
+        rootPath: workspaces.rootPath,
+        opencodeProjectId: workspaces.opencodeProjectId,
+        role: members.role,
+      })
+      .from(workspaces)
+      .innerJoin(members, and(eq(members.workspaceId, workspaces.id), eq(members.userId, DEV_USER_ID)))
+      .orderBy(desc(workspaces.createdAt));
+  });
+
+  app.post("/api/workspaces/:id/chats", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const workspace = await requireWorkspace(params.id);
+    if (!runtimeStatus().healthy) return reply.code(502).send({ error: "opencode", tag: "unavailable" });
+    const session = await opencode().createSession({ directory: workspace.rootPath });
+    if (!workspace.opencodeProjectId) {
+      await db.update(workspaces).set({ opencodeProjectId: session.projectID }).where(eq(workspaces.id, workspace.id));
+    }
+    const id = randomUUID();
+    const inserted = await db
+      .insert(chats)
+      .values({
+        id,
+        workspaceId: workspace.id,
+        opencodeSessionId: session.id,
+        title: session.title ?? null,
+        agent: session.agent ?? null,
+        modelProvider: session.model?.providerID ?? null,
+        modelId: session.model?.id ?? null,
+        runState: "idle",
+        createdBy: DEV_USER_ID,
+      })
+      .returning();
+    return inserted[0];
+  });
+
+  app.get("/api/workspaces/:id/chats", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    await requireWorkspace(params.id);
+    const query = z
+      .object({ archived: z.enum(["true", "false"]).optional(), q: z.string().optional() })
+      .parse(request.query);
+    const filters = [eq(chats.workspaceId, params.id)];
+    if (query.archived !== "true") filters.push(isNull(chats.archivedAt));
+    if (query.q) filters.push(ilike(chats.title, `%${query.q.replace(/[%_]/g, "")}%`));
+    return db.select().from(chats).where(and(...filters)).orderBy(desc(chats.lastEventAt));
+  });
+
+  app.get("/api/workspaces/:id/agents", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const workspace = await requireWorkspace(params.id);
+    const listed = await opencode().listAgents(workspace.rootPath);
+    return listed.data
+      .filter((agent) => !agent.hidden && (agent.mode === "primary" || agent.mode === "all"))
+      .map((agent) => ({ id: agent.id, name: agent.name, description: agent.description ?? null, mode: agent.mode }));
+  });
+
+  app.get("/api/workspaces/:id/models", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const workspace = await requireWorkspace(params.id);
+    const listed = await opencode().listModels(workspace.rootPath);
+    return listed.data
+      .filter((model) => model.enabled)
+      .map((model) => ({ id: model.modelID, providerID: model.providerID, name: model.name }));
+  });
+
+  app.get("/api/chats/:id", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const chat = await requireChat(params.id);
+    return { ...chat, pending: [] };
+  });
+
+  app.get("/api/chats/:id/messages", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const query = z.object({ cursor: z.string().optional() }).parse(request.query);
+    const chat = await requireChat(params.id);
+    return opencode().listMessages(chat.opencodeSessionId, query.cursor);
+  });
+
+  app.post("/api/chats/:id/prompts", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z
+      .object({
+        clientId: uuid,
+        text: z.string().trim().min(1).max(100_000),
+        delivery: z.enum(["steer", "queue"]).optional(),
+        agents: z.array(z.object({ name: z.string().min(1) })).max(8).optional(),
+      })
+      .parse(request.body);
+    const chat = await requireChat(params.id);
+    const member = await requireMember(chat.workspaceId);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    if (!runtimeStatus().healthy) return reply.code(502).send({ error: "opencode", tag: "unavailable" });
+
+    const key = `${chat.id}:${body.clientId}`;
+    const reserved = await sql.reserve();
+    try {
+      await reserved`select pg_advisory_lock(hashtextextended(${key}, 0))`;
+      const existing = await db.select().from(promptAccepts).where(eq(promptAccepts.id, body.clientId)).limit(1);
+      const prior = existing[0];
+      if (prior && prior.chatId !== chat.id) return reply.code(409).send({ error: "client_id_reused" });
+      if (prior?.status === "accepted" && prior.opencodeMessageId) {
+        return { clientId: prior.id, opencodeMessageId: prior.opencodeMessageId, delivery: prior.delivery, runState: chat.runState };
+      }
+
+      const running = chat.runState === "running" || chat.runState === "needs_you";
+      const delivery = !running ? "prompt" : body.delivery === "queue" ? "queue" : "steer";
+      if (!prior) {
+        await db.insert(promptAccepts).values({
+          id: body.clientId,
+          chatId: chat.id,
+          actorId: DEV_USER_ID,
+          delivery,
+          status: "accepted",
+        });
+      }
+
+      try {
+        const queued = await opencode().prompt({
+          sessionID: chat.opencodeSessionId,
+          text: body.text,
+          clientId: body.clientId,
+          actorId: DEV_USER_ID,
+          delivery: delivery === "prompt" ? undefined : delivery,
+          agents: body.agents,
+        });
+        const title = chat.title ?? body.text.slice(0, 80);
+        await db
+          .update(promptAccepts)
+          .set({ opencodeMessageId: queued.id, status: "accepted", error: null, delivery })
+          .where(eq(promptAccepts.id, body.clientId));
+        await db
+          .update(chats)
+          .set({ runState: "running", title, lastEventAt: new Date(), outcome: null })
+          .where(eq(chats.id, chat.id));
+        return { clientId: body.clientId, opencodeMessageId: queued.id, delivery, runState: "running" };
+      } catch (error) {
+        const failure = readFailure(error);
+        if (isConflict(failure)) {
+          const found = await opencode().findClientMessage(chat.opencodeSessionId, body.clientId);
+          if (found) {
+            await db
+              .update(promptAccepts)
+              .set({ opencodeMessageId: found, status: "accepted", error: null })
+              .where(eq(promptAccepts.id, body.clientId));
+            return { clientId: body.clientId, opencodeMessageId: found, delivery, runState: chat.runState };
+          }
+        }
+        await db
+          .update(promptAccepts)
+          .set({ status: "rejected", error: failure.tag ?? failure.message })
+          .where(eq(promptAccepts.id, body.clientId));
+        return reply.code(502).send({ error: "opencode", tag: failure.tag ?? "request_failed" });
+      }
+    } finally {
+      await reserved`select pg_advisory_unlock(hashtextextended(${key}, 0))`;
+      reserved.release();
+    }
+  });
+
+  app.post("/api/chats/:id/interrupt", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const chat = await requireChat(params.id);
+    const member = await requireMember(chat.workspaceId);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    const result = await opencode().interrupt(chat.opencodeSessionId);
+    await db
+      .update(chats)
+      .set({ runState: "idle", outcome: "interrupted", lastEventAt: new Date() })
+      .where(eq(chats.id, chat.id));
+    return result;
+  });
+
+  app.post("/api/chats/:id/agent", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z.object({ agent: z.string().min(1) }).parse(request.body);
+    const chat = await requireChat(params.id);
+    const member = await requireMember(chat.workspaceId);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    await opencode().switchAgent(chat.opencodeSessionId, body.agent);
+    await db.update(chats).set({ agent: body.agent, lastEventAt: new Date() }).where(eq(chats.id, chat.id));
+    return reply.code(204).send();
+  });
+
+  app.post("/api/chats/:id/model", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z.object({ providerID: z.string().min(1), id: z.string().min(1), variant: z.string().optional() }).parse(request.body);
+    const chat = await requireChat(params.id);
+    const member = await requireMember(chat.workspaceId);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    await opencode().switchModel(chat.opencodeSessionId, body);
+    await db
+      .update(chats)
+      .set({ modelProvider: body.providerID, modelId: body.id, lastEventAt: new Date() })
+      .where(eq(chats.id, chat.id));
+    return reply.code(204).send();
+  });
+
+  app.get("/api/ws", { websocket: true }, (socket) => {
+    const subscription = subscribe(
+      (frame) => {
+        socket.send(JSON.stringify(frame));
+        return socket.bufferedAmount;
+      },
+      () => socket.close(1013, "slow consumer"),
+    );
+    socket.on("message", (raw) => {
+      try {
+        const parsed = z.object({ chats: z.array(uuid), afterSeq: z.number().optional() }).parse(JSON.parse(String(raw)));
+        subscription.setChats(parsed.chats);
+      } catch {
+        socket.close(1008, "invalid hello");
+      }
+    });
+    socket.on("close", () => subscription.unsubscribe());
+  });
+}
+
+async function requireWorkspace(id: string) {
+  await requireMember(id);
+  const rows = await db.select().from(workspaces).where(eq(workspaces.id, id)).limit(1);
+  const workspace = rows[0];
+  if (!workspace) {
+    const error = new Error("workspace not found");
+    (error as { statusCode?: number }).statusCode = 404;
+    throw error;
+  }
+  return workspace;
+}
+
+async function requireMember(workspaceId: string) {
+  const rows = await db
+    .select()
+    .from(members)
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, DEV_USER_ID)))
+    .limit(1);
+  const member = rows[0];
+  if (!member) {
+    const error = new Error("workspace not found");
+    (error as { statusCode?: number }).statusCode = 404;
+    throw error;
+  }
+  return member;
+}
+
+async function requireChat(id: string) {
+  const rows = await db.select().from(chats).where(eq(chats.id, id)).limit(1);
+  const chat = rows[0];
+  if (!chat) {
+    const error = new Error("chat not found");
+    (error as { statusCode?: number }).statusCode = 404;
+    throw error;
+  }
+  await requireMember(chat.workspaceId);
+  return chat;
+}
+
+function resolveRoot(input: string) {
+  if (!isAbsolute(input)) throw Object.assign(new Error("root_path must be absolute"), { statusCode: 400 });
+  let root = input;
+  try {
+    root = realpathSync(input);
+  } catch {
+    throw Object.assign(new Error("root_path does not exist"), { statusCode: 400 });
+  }
+  if (!statSync(root).isDirectory()) throw Object.assign(new Error("root_path must be a directory"), { statusCode: 400 });
+  return root;
+}
+
+async function uniqueSlug(name: string) {
+  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "workspace";
+  for (let i = 0; i < 5; i += 1) {
+    const slug = i === 0 ? base : `${base}-${randomUUID().slice(0, 4)}`;
+    const existing = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.slug, slug)).limit(1);
+    if (existing.length === 0) return slug;
+  }
+  return `${base}-${randomUUID().slice(0, 8)}`;
+}
