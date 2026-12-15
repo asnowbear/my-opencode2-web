@@ -216,11 +216,11 @@ async function apply(event: LiveEvent) {
       lastEventAt: now,
     };
     if (event.setOutcome) next.outcome = event.outcome;
-    if (event.runState === "running" || event.runState === "idle") {
-      const session = await opencode().getSession(event.sessionID).catch(() => null);
-      if (session?.agent) next.agent = session.agent;
-      if (session?.model?.providerID) next.modelProvider = session.model.providerID;
-      if (session?.model?.id) next.modelId = session.model.id;
+    if (event.runState === "idle" || event.runState === "failed") {
+      const latest = await opencode().latestAssistant(event.sessionID).catch(() => null);
+      if (latest?.agent) next.agent = latest.agent;
+      if (latest?.providerID) next.modelProvider = latest.providerID;
+      if (latest?.modelID) next.modelId = latest.modelID;
     }
     await db.update(chats).set(next).where(eq(chats.id, chat.id));
     publish({

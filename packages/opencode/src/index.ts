@@ -110,6 +110,15 @@ export function bindClient(client: OpenCodeClient) {
     getSession(sessionID: string) {
       return client.session.get({ sessionID });
     },
+    async latestAssistant(sessionID: string) {
+      const page = await client.message.list({ sessionID, order: "desc", limit: 20 });
+      for (const message of page.data) {
+        if (message.type === "assistant") {
+          return { agent: message.agent, providerID: message.model.providerID, modelID: message.model.id };
+        }
+      }
+      return null;
+    },
     listMessages(sessionID: string, cursor?: string) {
       return client.message.list({ sessionID, order: "asc", limit: 100, cursor });
     },
