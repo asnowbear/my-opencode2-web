@@ -1,4 +1,26 @@
 export type RunState = "idle" | "running" | "needs_you" | "failed" | "unavailable";
+export type WaitKind = "permission" | "question";
+
+export type AskField = {
+  key: string;
+  type: "string" | "number" | "integer" | "boolean" | "multiselect" | "external";
+  title: string | null;
+  description: string | null;
+  required: boolean;
+  custom: boolean;
+  options: { value: string; label: string; description: string | null }[];
+  url: string | null;
+  when: { key: string; op: "eq" | "neq"; value: string | number | boolean }[];
+};
+
+export type PendingAsk =
+  | { kind: "permission"; id: string; action: string; resources: string[]; message: string | null }
+  | { kind: "question"; id: string; title: string; fields: AskField[] };
+
+export type Decision =
+  | { kind: "permission"; id: string; decision: "once" | "always" | "reject" }
+  | { kind: "question"; id: string; dismiss: true }
+  | { kind: "question"; id: string; answer: Record<string, string | number | boolean | string[]> };
 
 export type Workspace = {
   id: string;
@@ -17,6 +39,7 @@ export type Chat = {
   modelProvider: string | null;
   modelId: string | null;
   runState: RunState;
+  waitKind: WaitKind | null;
   outcome: string | null;
 };
 
@@ -57,7 +80,7 @@ export const harborApi = {
     api<Workspace>("/api/workspaces", { method: "POST", body: JSON.stringify({ name, rootPath }) }),
   chats: (workspaceId: string) => api<Chat[]>(`/api/workspaces/${workspaceId}/chats`),
   createChat: (workspaceId: string) => api<Chat>(`/api/workspaces/${workspaceId}/chats`, { method: "POST", body: "{}" }),
-  chat: (chatId: string) => api<Chat & { pending: PendingPrompt[] }>(`/api/chats/${chatId}`),
+  chat: (chatId: string) => api<Chat & { pending: PendingPrompt[]; ask: PendingAsk | null }>(`/api/chats/${chatId}`),
   messages: (chatId: string) => api<{ data: TranscriptMessage[] }>(`/api/chats/${chatId}/messages`),
   agents: (workspaceId: string) => api<{ id: string; name: string; description: string | null }[]>(`/api/workspaces/${workspaceId}/agents`),
   models: (workspaceId: string) => api<{ id: string; providerID: string; name: string }[]>(`/api/workspaces/${workspaceId}/models`),
@@ -67,6 +90,7 @@ export const harborApi = {
       body: JSON.stringify(body),
     }),
   interrupt: (chatId: string) => api(`/api/chats/${chatId}/interrupt`, { method: "POST", body: "{}" }),
+  decide: (chatId: string, body: Decision) => api(`/api/chats/${chatId}/decisions`, { method: "POST", body: JSON.stringify(body) }),
   setAgent: (chatId: string, agent: string) => api(`/api/chats/${chatId}/agent`, { method: "POST", body: JSON.stringify({ agent }) }),
   setModel: (chatId: string, model: { providerID: string; id: string }) =>
     api(`/api/chats/${chatId}/model`, { method: "POST", body: JSON.stringify(model) }),

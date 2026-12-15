@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { chats, type RunState } from "@harbor/db";
 import { bindClient, createClient, resolveOpencodeBin, type LiveEvent } from "@harbor/opencode";
 import { publish } from "./bus.js";
 import { db } from "./db.js";
 import { env, opencodeBaseUrl } from "./env.js";
+import { askedKind, chooseWait } from "./wait.js";
 
 export type RuntimeStatus = {
   healthy: boolean;
@@ -133,7 +134,7 @@ async function launch() {
       }
       stopEvents?.abort();
       if (wasHealthy) {
-        void db.update(chats).set({ runState: "unavailable" }).where(inArray(chats.runState, ["idle", "running"]));
+        void db.update(chats).set({ runState: "unavailable", waitKind: null }).where(inArray(chats.runState, ["idle", "running", "needs_you"]));
       }
       setTimeout(() => {
         void launch();
@@ -159,7 +160,7 @@ async function health() {
     status.version = info.version;
     status.lastError = null;
     if (wasDown) {
-      await db.update(chats).set({ runState: "idle" }).where(eq(chats.runState, "unavailable"));
+      await db.update(chats).set({ runState: "idle", waitKind: null }).where(eq(chats.runState, "unavailable"));
       startEvents();
     }
   } catch (error) {
@@ -168,7 +169,7 @@ async function health() {
     status.lastError = error instanceof Error ? error.message : String(error);
     if (wasHealthy) {
       stopEvents?.abort();
-      await db.update(chats).set({ runState: "unavailable" }).where(inArray(chats.runState, ["idle", "running"]));
+      await db.update(chats).set({ runState: "unavailable", waitKind: null }).where(inArray(chats.runState, ["idle", "running", "needs_you"]));
     }
   }
 }
@@ -196,11 +197,11 @@ async function pump(signal: AbortSignal) {
 
 async function apply(event: LiveEvent) {
   if (event.kind === "server.connected") {
-    await db.update(chats).set({ runState: "idle" }).where(eq(chats.runState, "unavailable"));
+    await db.update(chats).set({ runState: "idle", waitKind: null }).where(eq(chats.runState, "unavailable"));
     return;
   }
   if (event.kind === "location.shutdown") {
-    await db.update(chats).set({ runState: "unavailable" });
+    await db.update(chats).set({ runState: "unavailable", waitKind: null });
     return;
   }
   if (!("sessionID" in event) || !event.sessionID) return;
@@ -209,11 +210,17 @@ async function apply(event: LiveEvent) {
   if (!chat) return;
   const now = new Date();
 
+  if (event.kind === "wait") {
+    await applyWait(chat, event, now);
+    return;
+  }
+
   if (event.kind === "run") {
     if (event.onlyIfRunning && chat.runState !== "running") return;
-    const next: { runState: RunState; lastEventAt: Date; outcome?: string | null; agent?: string; modelProvider?: string; modelId?: string } = {
+    const next: { runState: RunState; lastEventAt: Date; waitKind: null; outcome?: string | null; agent?: string; modelProvider?: string; modelId?: string } = {
       runState: event.runState,
       lastEventAt: now,
+      waitKind: null,
     };
     if (event.setOutcome) next.outcome = event.outcome;
     if (event.runState === "idle" || event.runState === "failed") {
@@ -226,7 +233,7 @@ async function apply(event: LiveEvent) {
     publish({
       chatId: chat.id,
       type: "run_state",
-      payload: { runState: event.runState, outcome: event.setOutcome ? event.outcome : chat.outcome },
+      payload: { runState: event.runState, outcome: event.setOutcome ? event.outcome : chat.outcome, waitKind: null },
     });
     return;
   }
@@ -261,4 +268,43 @@ async function apply(event: LiveEvent) {
               : null;
   if (!type) return;
   publish({ chatId: chat.id, type, payload: event });
+}
+
+async function applyWait(chat: typeof chats.$inferSelect, event: Extract<LiveEvent, { kind: "wait" }>, now: Date) {
+  if (chat.runState === "unavailable") return;
+  if (event.phase === "asked") {
+    const waitKind = askedKind(chat.waitKind, event.waitKind);
+    if (chat.runState === "needs_you" && chat.waitKind === waitKind) return;
+    await db.update(chats).set({ runState: "needs_you", waitKind, lastEventAt: now }).where(eq(chats.id, chat.id));
+    publish({
+      chatId: chat.id,
+      type: "run_state",
+      payload: { runState: "needs_you", outcome: chat.outcome, waitKind },
+    });
+    return;
+  }
+  if (chat.runState !== "needs_you" && chat.runState !== "running") return;
+  let decision: ReturnType<typeof chooseWait> | null = null;
+  try {
+    decision = chooseWait(await opencode().countWaits(event.sessionID));
+  } catch {
+    if (chat.runState === "needs_you" && (chat.waitKind === event.waitKind || chat.waitKind == null)) {
+      decision = { runState: "running", waitKind: null };
+    }
+  }
+  if (!decision) return;
+  if (decision.runState === "running" && chat.runState !== "needs_you") return;
+  if (chat.runState === decision.runState && (chat.waitKind ?? null) === decision.waitKind) return;
+  const stillWaiting = decision.runState === "running" ? eq(chats.runState, "needs_you") : undefined;
+  const updated = await db
+    .update(chats)
+    .set({ runState: decision.runState, waitKind: decision.waitKind, lastEventAt: now })
+    .where(stillWaiting ? and(eq(chats.id, chat.id), stillWaiting) : eq(chats.id, chat.id))
+    .returning({ id: chats.id });
+  if (updated.length === 0) return;
+  publish({
+    chatId: chat.id,
+    type: "run_state",
+    payload: { runState: decision.runState, outcome: chat.outcome, waitKind: decision.waitKind },
+  });
 }

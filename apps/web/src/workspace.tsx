@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { harborApi, type Chat, type RunState, type TranscriptMessage } from "@/lib/api";
+import { harborApi, type AskField, type Chat, type PendingAsk, type RunState, type TranscriptMessage } from "@/lib/api";
 import { applyTextFrame, mergeLiveText, type LiveText } from "@/lib/live";
 
 type LiveTool = { id: string; name?: string; status: string };
@@ -40,6 +40,13 @@ const runLabel: Record<RunState, string> = {
   failed: "失败",
   unavailable: "离线",
 };
+
+function statusLabel(chat: { runState: RunState; waitKind?: string | null }) {
+  if (chat.runState !== "needs_you") return runLabel[chat.runState];
+  if (chat.waitKind === "permission") return "等你确认 · 等待许可";
+  if (chat.waitKind === "question") return "等你确认 · 等待回答";
+  return runLabel.needs_you;
+}
 
 export function WorkspaceScreen() {
   const params = useParams({ strict: false }) as { workspaceId?: string; chatId?: string };
@@ -93,6 +100,7 @@ export function WorkspaceScreen() {
           payload: {
             runState?: RunState;
             outcome?: string | null;
+            waitKind?: string | null;
             assistantMessageID?: string;
             delta?: string;
             text?: string;
@@ -119,7 +127,19 @@ export function WorkspaceScreen() {
         if (frame.type === "run_state" && frame.chatId) {
           queryClient.setQueryData<Chat[]>(["chats", workspaceId], (current) =>
             current?.map((chat) =>
-              chat.id === frame.chatId ? { ...chat, runState: frame.payload.runState ?? chat.runState, outcome: frame.payload.outcome ?? chat.outcome } : chat,
+              chat.id === frame.chatId
+                ? {
+                    ...chat,
+                    runState: frame.payload.runState ?? chat.runState,
+                    outcome: frame.payload.outcome ?? chat.outcome,
+                    waitKind:
+                      frame.payload.waitKind === undefined
+                        ? chat.waitKind
+                        : frame.payload.waitKind === "permission" || frame.payload.waitKind === "question"
+                          ? frame.payload.waitKind
+                          : null,
+                  }
+                : chat,
             ),
           );
           if (frame.payload.runState && frame.payload.runState !== "running") {
@@ -204,7 +224,7 @@ export function WorkspaceScreen() {
                   className={`block rounded-md px-2 py-2 text-sm hover:bg-accent ${chat.id === params.chatId ? "bg-accent" : ""}`}
                 >
                   <div className="truncate">{chat.title || "新聊天"}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{runLabel[chat.runState]}</div>
+                  <div className="mt-1 text-xs text-muted-foreground">{statusLabel(chat)}</div>
                 </Link>
               </li>
             ))}
@@ -218,21 +238,7 @@ export function WorkspaceScreen() {
           <div className="grid h-full place-items-center text-sm text-muted-foreground">选择一条聊天，或新建一条。</div>
         )}
       </section>
-      <aside className="border-l border-border p-4">
-        <h2 className="text-sm font-medium">这一轮</h2>
-        <p className="mt-2 text-sm text-muted-foreground">{active ? runLabel[active.runState] : "没有进行中的聊天"}</p>
-        {active?.outcome ? <p className="mt-1 text-xs text-muted-foreground">结果 {active.outcome}</p> : null}
-        <Separator className="my-4" />
-        <ul className="space-y-2 text-sm">
-          {tools.length === 0 ? <li className="text-muted-foreground">还没有工具调用</li> : null}
-          {tools.map((tool) => (
-            <li key={tool.id} className="rounded-md bg-muted px-2 py-1.5">
-              <div className="truncate">{tool.name || tool.id}</div>
-              <div className="text-xs text-muted-foreground">{tool.status}</div>
-            </li>
-          ))}
-        </ul>
-      </aside>
+      <RoundAside chat={active} tools={tools} canWrite={workspaces.data.find((item) => item.id === workspaceId)?.role !== "viewer"} />
     </div>
   );
 }
@@ -318,7 +324,7 @@ function Conversation({ chat, workspaceId, texts }: { chat: Chat; workspaceId: s
             </option>
           ))}
         </select>
-        <span className="ml-auto text-xs text-muted-foreground">{runLabel[chat.runState]}</span>
+        <span className="ml-auto text-xs text-muted-foreground">{statusLabel(chat)}</span>
       </div>
       <ScrollArea className="min-h-0 flex-1">
         <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
@@ -417,6 +423,245 @@ function AssistantBubble({ text, reasoning }: { text: string; reasoning: string 
       <p className="whitespace-pre-wrap">{text}</p>
     </div>
   );
+}
+
+function RoundAside({ chat, tools, canWrite }: { chat: Chat | null; tools: LiveTool[]; canWrite: boolean }) {
+  const detail = useQuery({
+    queryKey: ["chat", chat?.id],
+    queryFn: () => harborApi.chat(chat!.id),
+    enabled: Boolean(chat),
+  });
+  const ask = chat?.runState === "needs_you" && detail.data?.runState === "needs_you" ? detail.data.ask ?? null : null;
+  const readingAsk = chat?.runState === "needs_you" && !ask && !detail.isError;
+  return (
+    <aside className="min-h-0 overflow-auto border-l border-border p-4">
+      <h2 className="text-sm font-medium">这一轮</h2>
+      <p className="mt-2 text-sm text-muted-foreground">{chat ? statusLabel(chat) : "没有进行中的聊天"}</p>
+      {chat?.outcome ? <p className="mt-1 text-xs text-muted-foreground">结果 {chat.outcome}</p> : null}
+      {chat && ask ? <Decision key={ask.id} chatId={chat.id} ask={ask} canWrite={canWrite} /> : null}
+      {readingAsk ? <p className="mt-3 text-xs text-muted-foreground">正在读取要确认的内容</p> : null}
+      {chat?.runState === "needs_you" && !ask && detail.isError ? <p className="mt-3 text-xs text-muted-foreground">暂时读不到要确认的内容</p> : null}
+      <Separator className="my-4" />
+      <ul className="space-y-2 text-sm">
+        {tools.length === 0 ? <li className="text-muted-foreground">还没有工具调用</li> : null}
+        {tools.map((tool) => (
+          <li key={tool.id} className="rounded-md bg-muted px-2 py-1.5">
+            <div className="truncate">{tool.name || tool.id}</div>
+            <div className="text-xs text-muted-foreground">{tool.status}</div>
+          </li>
+        ))}
+      </ul>
+    </aside>
+  );
+}
+
+function Decision({ chatId, ask, canWrite }: { chatId: string; ask: PendingAsk; canWrite: boolean }) {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  async function submit(body: Parameters<typeof harborApi.decide>[1]) {
+    setError(null);
+    setPending(true);
+    try {
+      await harborApi.decide(chatId, body);
+      await queryClient.invalidateQueries({ queryKey: ["chats"] });
+      await queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
+    } catch {
+      setError("没有提交成功");
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div className="mt-4 space-y-3 text-sm">
+      {ask.kind === "permission" ? (
+        <>
+          <p className="break-words">{ask.action}</p>
+          {ask.resources.length > 0 ? <p className="break-words text-xs text-muted-foreground">{ask.resources.join("，")}</p> : null}
+          {ask.message ? <p className="whitespace-pre-wrap text-xs text-muted-foreground">{ask.message}</p> : null}
+          {canWrite ? (
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" size="sm" disabled={pending} onClick={() => void submit({ kind: "permission", id: ask.id, decision: "once" })}>
+                仅此一次
+              </Button>
+              <Button type="button" size="sm" variant="secondary" disabled={pending} onClick={() => void submit({ kind: "permission", id: ask.id, decision: "always" })}>
+                始终允许
+              </Button>
+              <Button type="button" size="sm" variant="secondary" disabled={pending} onClick={() => void submit({ kind: "permission", id: ask.id, decision: "reject" })}>
+                拒绝
+              </Button>
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <QuestionAsk ask={ask} canWrite={canWrite} pending={pending} onSubmit={(answer) => void submit({ kind: "question", id: ask.id, answer })} onDismiss={() => void submit({ kind: "question", id: ask.id, dismiss: true })} />
+      )}
+      {error ? <p className="text-xs text-destructive">{error}</p> : null}
+    </div>
+  );
+}
+
+function QuestionAsk({
+  ask,
+  canWrite,
+  pending,
+  onSubmit,
+  onDismiss,
+}: {
+  ask: Extract<PendingAsk, { kind: "question" }>;
+  canWrite: boolean;
+  pending: boolean;
+  onSubmit: (answer: Record<string, string | number | boolean | string[]>) => void;
+  onDismiss: () => void;
+}) {
+  const [selected, setSelected] = useState<Record<string, string | string[]>>({});
+  const [custom, setCustom] = useState<Record<string, string>>({});
+  const visible = ask.fields.filter((field) => fieldActive(field, selected, custom));
+  const answer = collectAnswer(visible, selected, custom);
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (Object.keys(answer).length === 0) return;
+        onSubmit(answer);
+      }}
+    >
+      <p className="font-medium">{ask.title}</p>
+      {visible.map((field) => (
+        <fieldset key={field.key} className="space-y-1">
+          <legend className="text-xs text-muted-foreground">{field.title || field.key}</legend>
+          {field.description ? <p className="whitespace-pre-wrap break-words">{field.description}</p> : null}
+          {field.type === "external" && field.url ? (
+            <a className="break-all text-xs underline" href={field.url} target="_blank" rel="noreferrer">
+              {field.url}
+            </a>
+          ) : null}
+          {field.type === "boolean" ? (
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={selected[field.key] === "true"}
+                disabled={!canWrite}
+                onChange={(event) => setSelected((current) => ({ ...current, [field.key]: event.target.checked ? "true" : "false" }))}
+              />
+              是
+            </label>
+          ) : null}
+          {field.type === "multiselect"
+            ? field.options.map((option) => {
+                const values = Array.isArray(selected[field.key]) ? selected[field.key] : [];
+                return (
+                  <label key={option.value} className="flex items-start gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={values.includes(option.value)}
+                      disabled={!canWrite}
+                      onChange={() =>
+                        setSelected((current) => {
+                          const value = current[field.key];
+                          const picked = Array.isArray(value) ? value : [];
+                          const next = picked.includes(option.value) ? picked.filter((item) => item !== option.value) : [...picked, option.value];
+                          return { ...current, [field.key]: next };
+                        })
+                      }
+                    />
+                    <span>
+                      {option.label}
+                      {option.description ? <span className="block text-muted-foreground">{option.description}</span> : null}
+                    </span>
+                  </label>
+                );
+              })
+            : null}
+          {field.type === "string"
+            ? field.options.map((option) => (
+                <label key={option.value} className="flex items-start gap-2 text-xs">
+                  <input
+                    type="radio"
+                    name={`${ask.id}-${field.key}`}
+                    checked={selected[field.key] === option.value && !custom[field.key]?.trim()}
+                    disabled={!canWrite}
+                    onChange={() => {
+                      setSelected((current) => ({ ...current, [field.key]: option.value }));
+                      setCustom((current) => ({ ...current, [field.key]: "" }));
+                    }}
+                  />
+                  <span>
+                    {option.label}
+                    {option.description ? <span className="block text-muted-foreground">{option.description}</span> : null}
+                  </span>
+                </label>
+              ))
+            : null}
+          {field.type === "number" || field.type === "integer" || (field.custom && field.type !== "external" && field.type !== "boolean") ? (
+            <input
+              className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs"
+              placeholder={field.custom ? "自己填写" : field.title || field.key}
+              inputMode={field.type === "number" || field.type === "integer" ? "decimal" : "text"}
+              disabled={!canWrite}
+              value={custom[field.key] ?? ""}
+              onChange={(event) => {
+                const value = event.target.value;
+                setCustom((current) => ({ ...current, [field.key]: value }));
+                if (field.type === "string" && value.trim()) setSelected((current) => ({ ...current, [field.key]: "" }));
+              }}
+            />
+          ) : null}
+        </fieldset>
+      ))}
+      {canWrite ? (
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" size="sm" disabled={pending || Object.keys(answer).length === 0}>
+            提交回答
+          </Button>
+          <Button type="button" size="sm" variant="secondary" disabled={pending} onClick={onDismiss}>
+            不回答
+          </Button>
+        </div>
+      ) : null}
+    </form>
+  );
+}
+
+function fieldActive(field: AskField, selected: Record<string, string | string[]>, custom: Record<string, string>) {
+  return field.when.every((item) => {
+    const typed = custom[item.key]?.trim();
+    const current = typed || selected[item.key];
+    const values = Array.isArray(current) ? current : current ? [String(current)] : [];
+    const hit = values.includes(String(item.value));
+    return item.op === "eq" ? hit : !hit;
+  });
+}
+
+function collectAnswer(fields: AskField[], selected: Record<string, string | string[]>, custom: Record<string, string>) {
+  const answer: Record<string, string | number | boolean | string[]> = {};
+  for (const field of fields) {
+    if (field.type === "external") continue;
+    if (field.type === "boolean") {
+      if (selected[field.key] === "true" || selected[field.key] === "false") answer[field.key] = selected[field.key] === "true";
+      continue;
+    }
+    if (field.type === "number" || field.type === "integer") {
+      const raw = custom[field.key]?.trim();
+      if (!raw) continue;
+      const value = field.type === "integer" ? Number.parseInt(raw, 10) : Number(raw);
+      if (!Number.isNaN(value)) answer[field.key] = value;
+      continue;
+    }
+    if (field.type === "multiselect") {
+      const values = Array.isArray(selected[field.key]) ? [...selected[field.key]] : [];
+      const extra = custom[field.key]?.trim();
+      if (extra) values.push(extra);
+      if (values.length > 0) answer[field.key] = values;
+      continue;
+    }
+    const typed = custom[field.key]?.trim();
+    if (typed) answer[field.key] = typed;
+    else if (typeof selected[field.key] === "string" && selected[field.key]) answer[field.key] = selected[field.key];
+  }
+  return answer;
 }
 
 function CreateWorkspace() {

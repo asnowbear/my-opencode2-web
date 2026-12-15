@@ -14,7 +14,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 2. 执行 `opencode serve --hostname 127.0.0.1 --port <OPENCODE_PORT>`。二进制默认从依赖里的 `@opencode/cli` 解析，可以用 `OPENCODE_BIN` 覆盖。
 3. 轮询 `/api` 的 server info，健康之后把 `unavailable` 的聊天收回 `idle`。
 4. 订阅 OpenCode 的 SSE，断线后隔一秒重连。
-5. 子进程退出或 health 失败时，把 `idle` 和 `running` 的聊天标成 `unavailable`，然后重新拉起。`location.shutdown` 把所有聊天标成 `unavailable`。`server.connected` 再把 `unavailable` 收回 `idle`。
+5. 子进程退出或 health 失败时，把 `idle`、`running` 和 `needs_you` 的聊天标成 `unavailable`，然后重新拉起。`location.shutdown` 把所有聊天标成 `unavailable`。`server.connected` 再把 `unavailable` 收回 `idle`。等待中的类别一并清掉。
 
 页面不监督 OpenCode。OpenCode 挂了，页面只看到 `unavailable`，以及发送和新建聊天返回 502 `{ error: "opencode", tag: "unavailable" }`。
 
@@ -31,7 +31,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 | `prompt_accepts` | 一次发送的接受记录。主键是浏览器传来的 `clientId`，另有唯一约束 `(chat_id, id)`。 |
 | `settings` | 按 `scope`（`user` 或 `workspace`）、`scope_id`、`key` 存 jsonb。HC-1 不读写。 |
 
-聊天上已经留好、但 HC-1 不写入业务含义的列：`parent_chat_id`、`archived_at`。`run_state` 的 `needs_you` 同样只在约束里，没有写入路径。
+聊天上已经留好、但还没有业务写入的列：`parent_chat_id`、`archived_at`。`run_state` 的 `needs_you` 在 HC-3 写入。旁边的 `wait_kind` 只在这个状态有值，取值 `permission`（等待许可）或 `question`（等待回答），离开 `needs_you` 时清掉。决定的正文不进这张表。
 
 删除工作区级联删除成员和聊天，删除聊天级联删除 `prompt_accepts`。OpenCode 那边的 session 不会跟着删。以后做删除，要单独决定 session 是否保留。
 
@@ -51,7 +51,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 2. 对 `chatId:clientId` 取 `pg_advisory_lock(hashtextextended(key, 0))`。锁在归还连接时用同一条连接解开。
 3. 已有 `accepted` 且已经写下 `opencode_message_id` 的记录：直接返回那条，不再调用 OpenCode。同一个 `clientId` 用在另一条聊天上返回 409 `client_id_reused`。
 4. 没有记录就先插入 `accepted`。聊天不在 `running` 或 `needs_you` 时，`delivery` 强制为 `prompt`，忽略调用方传来的 steer 或 queue。
-5. 调用 `session.prompt`。metadata 里带 `harborClientId` 和 `actorId`。成功后把 OpenCode 的消息 id 写回 `prompt_accepts`，聊天改为 `running`，没有标题时用文本前 80 字。
+5. 调用 `session.prompt`。metadata 里带 `harborClientId` 和 `actorId`。成功后把 OpenCode 的消息 id 写回 `prompt_accepts`。聊天不是 `needs_you` 时改为 `running`，并清掉 outcome；已经在等确认时保持 `needs_you` 和 `wait_kind`。没有标题时用文本前 80 字。
 6. OpenCode 返回 409、`ConflictError` 或 `SessionBusyError` 时，用 `harborClientId` 在 inbox 和最近的用户消息里找回那条，找回了就当作这次发送已经生效。找不到才把记录标成 `rejected` 并返回 502。
 
 验收脚本 `pnpm --filter @harbor/api check` 用同一个 `clientId` 发两次，断言只有一条用户消息。改发送路径时要保持这个结果。
@@ -72,6 +72,12 @@ OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`a
 | `session.shell.started` / `shell.ended` | 转发 |
 | `session.agent.selected` / `session.model.selected` | 写聊天行 |
 | `session.renamed` | 写标题 |
+| `permission.asked` | `needs_you`，`wait_kind=permission`。事件里的许可内容不落库 |
+| `permission.replied` | 再看 OpenCode 里还悬着的许可和提问。都没有，且当前是 `needs_you`，回到 `running` 并清掉 `wait_kind`。已经结束的一轮不被这帧改回 `running` |
+| `form.created`，且 `metadata.kind` 为 `question` | `needs_you`，`wait_kind=question`。若已经在等许可，类别仍是 `permission`。表单正文不落库 |
+| `form.replied` / `form.cancelled` | 与 `permission.replied` 相同，按还悬着的许可和提问决定留在 `needs_you` 还是回到 `running` |
+
+其他 form 不改变运行状态。提问就是 OpenCode 里 `metadata.kind` 为 `question` 的 form。
 
 文本、思考、工具和 shell 的权威记录是 OpenCode 的消息，不是 Harbor。转发只为了让开着的页面不用轮询。`GET /api/chats/:id/messages` 按时间正序向 OpenCode 要一页，`cursor` 原样往下传。
 
@@ -87,8 +93,9 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 - `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。
 - `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
 - `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
-- `GET /api/chats/:id`：聊天行，外加 `pending`。里面是 `prompt_accepts` 里 `delivery=queue`、`status=accepted`、且还没出现在 OpenCode 消息列表中的发送。每项是 `{ clientId, opencodeMessageId, text }`。正文不另存；inbox 里还能读到时带上 `text`，否则 `text` 为 null。
-- `POST /api/chats/:id/interrupt`：`session.interrupt({ resume: false })`，聊天改为 `idle`，outcome `interrupted`。
+- `GET /api/chats/:id`：聊天行，外加 `pending` 和 `ask`。`pending` 是 `prompt_accepts` 里 `delivery=queue`、`status=accepted`、且还没出现在 OpenCode 消息列表中的发送。每项是 `{ clientId, opencodeMessageId, text }`。正文不另存；inbox 里还能读到时带上 `text`，否则 `text` 为 null。`ask` 只在 `needs_you` 时向 OpenCode 读当前这一条许可或提问，不落库；不是这个状态时为 null。有许可时先给出许可。
+- `POST /api/chats/:id/decisions`：把决定原样交给 OpenCode。许可是 `{ kind: "permission", id, decision: "once" | "always" | "reject" }`，提问是 `{ kind: "question", id, answer }` 或 `{ kind: "question", id, dismiss: true }`。成功是 204。Harbor 不保存正文。`viewer` 返回 403。
+- `POST /api/chats/:id/interrupt`：若当前是 `needs_you`，先拒绝还没处理的许可并取消提问，再 `session.interrupt({ resume: false })`。聊天改为 `idle`，outcome `interrupted`，`wait_kind` 清掉。
 - `POST /api/chats/:id/agent`、`POST /api/chats/:id/model`：切换并写回聊天行，成功是 204。
 
 当前用户写死为 `DEV_USER_ID`。`requireMember` 找不到成员时返回 404，不暴露工作区是否存在。换成真正的登录时，只替换「当前用户是谁」，成员检查和 403 留在原地。
@@ -102,6 +109,8 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
 
 右栏的工具列表只来自这一次连接里收到的 `tool` 帧，包括补放还留在内存里的帧。刷新后如果游标接不上，不从消息里的 tool part 重建。历史里的工具显示在转录的助手消息下面。
+
+`needs_you` 时右栏在工具列表之上显示类别，并给出当前这一条许可或提问。类别来自 `chats.wait_kind`，刷新后还在；正文每次向 OpenCode 读。提交决定不另开聊天。
 
 ## 不要打破的决定
 

@@ -103,7 +103,8 @@ export async function registerRoutes(app: FastifyInstance) {
   app.get("/api/chats/:id", async (request) => {
     const params = z.object({ id: uuid }).parse(request.params);
     const chat = await requireChat(params.id);
-    return { ...chat, pending: await pendingFor(chat) };
+    const ask = chat.runState === "needs_you" ? await opencode().pendingAsk(chat.opencodeSessionId).catch(() => null) : null;
+    return { ...chat, pending: await pendingFor(chat), ask };
   });
 
   app.get("/api/chats/:id/messages", async (request) => {
@@ -161,15 +162,22 @@ export async function registerRoutes(app: FastifyInstance) {
           agents: body.agents,
         });
         const title = chat.title ?? body.text.slice(0, 80);
+        const stayWaiting = chat.runState === "needs_you";
+        const runState = stayWaiting ? "needs_you" : "running";
         await db
           .update(promptAccepts)
           .set({ opencodeMessageId: queued.id, status: "accepted", error: null, delivery })
           .where(eq(promptAccepts.id, body.clientId));
         await db
           .update(chats)
-          .set({ runState: "running", title, lastEventAt: new Date(), outcome: null })
+          .set({
+            runState,
+            title,
+            lastEventAt: new Date(),
+            outcome: stayWaiting ? chat.outcome : null,
+          })
           .where(eq(chats.id, chat.id));
-        return { clientId: body.clientId, opencodeMessageId: queued.id, delivery, runState: "running" };
+        return { clientId: body.clientId, opencodeMessageId: queued.id, delivery, runState };
       } catch (error) {
         const failure = readFailure(error);
         if (isConflict(failure)) {
@@ -199,12 +207,53 @@ export async function registerRoutes(app: FastifyInstance) {
     const chat = await requireChat(params.id);
     const member = await requireMember(chat.workspaceId);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    if (chat.runState === "needs_you") await opencode().dismissWaits(chat.opencodeSessionId);
     const result = await opencode().interrupt(chat.opencodeSessionId);
     await db
       .update(chats)
-      .set({ runState: "idle", outcome: "interrupted", lastEventAt: new Date() })
+      .set({ runState: "idle", outcome: "interrupted", waitKind: null, lastEventAt: new Date() })
       .where(eq(chats.id, chat.id));
     return result;
+  });
+
+  const answerValue = z.union([z.string().max(10_000), z.number(), z.boolean(), z.array(z.string().max(10_000)).max(32)]);
+  app.post("/api/chats/:id/decisions", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z
+      .union([
+        z.object({
+          kind: z.literal("permission"),
+          id: z.string().min(1).max(200),
+          decision: z.enum(["once", "always", "reject"]),
+        }),
+        z.object({
+          kind: z.literal("question"),
+          id: z.string().min(1).max(200),
+          dismiss: z.literal(true),
+        }),
+        z.object({
+          kind: z.literal("question"),
+          id: z.string().min(1).max(200),
+          answer: z.record(answerValue).refine((value) => {
+            const keys = Object.keys(value);
+            return keys.length > 0 && keys.length <= 32;
+          }),
+        }),
+      ])
+      .parse(request.body);
+    const chat = await requireChat(params.id);
+    const member = await requireMember(chat.workspaceId);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    if (!runtimeStatus().healthy) return reply.code(502).send({ error: "opencode", tag: "unavailable" });
+    try {
+      if (body.kind === "permission") await opencode().replyPermission(chat.opencodeSessionId, body.id, body.decision);
+      else if ("dismiss" in body) await opencode().cancelQuestion(chat.opencodeSessionId, body.id);
+      else await opencode().replyQuestion(chat.opencodeSessionId, body.id, body.answer);
+    } catch (error) {
+      const failure = readFailure(error);
+      return reply.code(502).send({ error: "opencode", tag: failure.tag ?? "request_failed" });
+    }
+    return reply.code(204).send();
   });
 
   app.post("/api/chats/:id/agent", async (request, reply) => {
