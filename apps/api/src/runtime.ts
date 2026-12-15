@@ -224,7 +224,6 @@ async function apply(event: LiveEvent) {
     }
     await db.update(chats).set(next).where(eq(chats.id, chat.id));
     publish({
-      seq: null,
       chatId: chat.id,
       type: "run_state",
       payload: { runState: event.runState, outcome: event.setOutcome ? event.outcome : chat.outcome },
@@ -261,5 +260,5 @@ async function apply(event: LiveEvent) {
               ? "shell"
               : null;
   if (!type) return;
-  publish({ seq: null, chatId: chat.id, type, payload: event });
+  publish({ chatId: chat.id, type, payload: event });
 }

@@ -20,6 +20,12 @@ export type Chat = {
   outcome: string | null;
 };
 
+export type PendingPrompt = {
+  clientId: string;
+  opencodeMessageId: string | null;
+  text: string | null;
+};
+
 export type Part = { type: string; text?: string; name?: string; id?: string; state?: { status?: string } };
 
 export type TranscriptMessage = {
@@ -51,7 +57,7 @@ export const harborApi = {
     api<Workspace>("/api/workspaces", { method: "POST", body: JSON.stringify({ name, rootPath }) }),
   chats: (workspaceId: string) => api<Chat[]>(`/api/workspaces/${workspaceId}/chats`),
   createChat: (workspaceId: string) => api<Chat>(`/api/workspaces/${workspaceId}/chats`, { method: "POST", body: "{}" }),
-  chat: (chatId: string) => api<Chat>(`/api/chats/${chatId}`),
+  chat: (chatId: string) => api<Chat & { pending: PendingPrompt[] }>(`/api/chats/${chatId}`),
   messages: (chatId: string) => api<{ data: TranscriptMessage[] }>(`/api/chats/${chatId}/messages`),
   agents: (workspaceId: string) => api<{ id: string; name: string; description: string | null }[]>(`/api/workspaces/${workspaceId}/agents`),
   models: (workspaceId: string) => api<{ id: string; providerID: string; name: string }[]>(`/api/workspaces/${workspaceId}/models`),

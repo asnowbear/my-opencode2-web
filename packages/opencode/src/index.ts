@@ -144,6 +144,39 @@ export function bindClient(client: OpenCodeClient) {
         metadata: { harborClientId: input.clientId, actorId: input.actorId },
       });
     },
+    async listUserMarks(sessionID: string) {
+      const ids = new Set<string>();
+      const clientIds = new Set<string>();
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const listed = await client.message.list(
+          cursor ? { sessionID, type: "user", limit: 100, cursor } : { sessionID, type: "user", limit: 100 },
+        );
+        for (const message of listed.data) {
+          if (message.type !== "user") continue;
+          ids.add(message.id);
+          const mark = clientIdOf(message.metadata as Metadata);
+          if (mark) clientIds.add(mark);
+        }
+        const next = listed.cursor.next ?? undefined;
+        if (!next || next === cursor) break;
+        cursor = next;
+      }
+      return { ids, clientIds };
+    },
+    async listQueueInbox(sessionID: string) {
+      const inbox = await client.session.inbox.list({ sessionID });
+      const items: { id: string; clientId: string | null; text: string }[] = [];
+      for (const item of inbox) {
+        if (item.type !== "user") continue;
+        items.push({
+          id: item.id,
+          clientId: clientIdOf(item.payload.metadata as Metadata) ?? null,
+          text: item.payload.text,
+        });
+      }
+      return items;
+    },
     async findClientMessage(sessionID: string, clientId: string) {
       const inbox = await client.session.inbox.list({ sessionID });
       for (const item of inbox) {
