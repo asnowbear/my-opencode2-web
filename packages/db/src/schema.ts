@@ -51,6 +51,7 @@ export const chats = pgTable("chats", {
   modelProvider: text("model_provider"),
   modelId: text("model_id"),
   runState: text("run_state").notNull().default("idle"),
+  waitKind: text("wait_kind"),
   outcome: text("outcome"),
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   lastEventAt: timestamp("last_event_at", { withTimezone: true }).notNull().defaultNow(),

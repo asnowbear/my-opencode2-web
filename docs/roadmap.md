@@ -28,11 +28,13 @@ HC-1 已经在 `main` 上。后面的切片沿着 [产品](product.md) 和 [架�
 
 ## HC-3 等你确认
 
-`needs_you` 表示这一轮停住，等人处理 OpenCode 的权限或提问。现在没有任何事件把它写上，界面上的「等你确认」到不了。
+已完成。`needs_you` 由 OpenCode 的许可和提问写上。
 
-- 订阅 OpenCode 里表示「等待许可」和「等待回答」的事件，映射到 `needs_you`。人提交决定后回到 `running`，这一轮结束时仍走现有的 succeeded、failed、interrupted。
-- 决定的内容留在 OpenCode。Harbor 只记录「正在等」和「等的是哪一类」，以便列表和右栏能显示。
-- 发送规则已经把 `needs_you` 当成还在跑：默认 steer，也可以 queue。不要在等待时另开一条聊天来回答。
+- `permission.asked` 写成 `needs_you`，`wait_kind=permission`。`permission.replied` 之后，如果没有别的许可或提问，回到 `running`。
+- 提问是 `metadata.kind` 为 `question` 的 form。`form.created` 写成 `wait_kind=question`。`form.replied` 或 `form.cancelled` 之后同样回到 `running`，除非还有别的等待。其他 form 不改变运行状态。
+- 决定的正文留在 OpenCode。Harbor 只在 `chats.wait_kind` 记下类别。列表和右栏显示「等待许可」或「等待回答」；右栏再向 OpenCode 读当前这一条，提交走 `POST /api/chats/:id/decisions`，不落库。
+- 等待时发送仍是默认 steer，也可以 queue，不另开聊天，也不把 `needs_you` 清掉。停止会先拒绝未处理的许可、取消提问，再走原来的 interrupted。
+- 一轮结束仍是 succeeded、failed、interrupted。OpenCode 不在时，`needs_you` 和 idle、running 一样变成 `unavailable`。
 
 ## HC-4 任务
 

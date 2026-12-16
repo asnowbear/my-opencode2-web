@@ -5,10 +5,12 @@ import { runBusTests } from "./bus.test.js";
 import { env } from "./env.js";
 import { runPendingTests } from "./pending.test.js";
 import { runLiveTextTests } from "../../web/src/lib/live.test.js";
+import { runWaitTests } from "./wait.test.js";
 
 runBusTests();
 runPendingTests();
 runLiveTextTests();
+runWaitTests();
 
 const base = process.env.HARBOR_URL ?? `http://127.0.0.1:${env.harborPort}`;
 
@@ -45,6 +47,7 @@ assert(workspace.status === 200, `workspace ${workspace.status} ${JSON.stringify
 
 const chat = await request(`/api/workspaces/${workspace.body.id}/chats`, { method: "POST", body: "{}" });
 assert(chat.status === 200 && chat.body.opencodeSessionId, `chat ${chat.status} ${JSON.stringify(chat.body)}`);
+await assertWaits(workspace.body.id, chat.body.id, chat.body.opencodeSessionId);
 
 const clientId = crypto.randomUUID();
 const first = await request(`/api/chats/${chat.body.id}/prompts`, {
@@ -131,3 +134,109 @@ assert(invalidCode === 1008, `invalid hello closed ${invalidCode}`);
 
 console.log("harbor check passed");
 console.log(JSON.stringify({ workspace: workspace.body.id, chat: chat.body.id, clientId, opencode: health.body.opencode.version }));
+
+async function opencodeRequest(path: string, init?: RequestInit) {
+  const authorization = `Basic ${Buffer.from(`opencode:${env.opencodePassword}`).toString("base64")}`;
+  const response = await fetch(`http://127.0.0.1:${env.opencodePort}${path}`, {
+    ...init,
+    headers: { authorization, "content-type": "application/json", ...(init?.headers ?? {}) },
+  });
+  const text = await response.text();
+  return { status: response.status, body: text ? JSON.parse(text) : null };
+}
+
+async function untilChat(id: string, ready: (view: { status: number; body: Record<string, unknown> }) => boolean, timeoutMs = 8_000) {
+  const deadline = Date.now() + timeoutMs;
+  let last: { status: number; body: Record<string, unknown> } | null = null;
+  while (Date.now() < deadline) {
+    last = await request(`/api/chats/${id}`);
+    if (last && ready(last)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`timed out waiting for chat: ${JSON.stringify(last?.body)}`);
+}
+
+async function assertWaits(workspaceId: string, chatId: string, sessionID: string) {
+  const createdPromise = opencodeRequest(`/api/session/${encodeURIComponent(sessionID)}/form`, {
+    method: "POST",
+    body: JSON.stringify({
+      title: "Questions",
+      metadata: { kind: "question" },
+      fields: [
+        {
+          key: "q0",
+          type: "string",
+          title: "Ship",
+          description: "Ship it?",
+          custom: true,
+          options: [{ value: "yes", label: "yes", description: "do it" }],
+        },
+      ],
+    }),
+  });
+  const waiting = await untilChat(
+    chatId,
+    (view) => view.body.runState === "needs_you" && view.body.waitKind === "question" && (view.body.ask as { kind?: string } | null)?.kind === "question",
+  );
+  const ask = waiting.body.ask as { id: string; fields?: { description?: string }[] };
+  assert(ask.fields?.some((field) => field.description === "Ship it?"), "the open chat reads the question from opencode");
+  const listed = await request(`/api/workspaces/${workspaceId}/chats`);
+  assert(listed.body.some((item: { id?: string; waitKind?: string }) => item.id === chatId && item.waitKind === "question"), "the chat list records the question kind");
+  assert(!JSON.stringify(listed.body).includes("Ship it?"), "the chat list does not store the question");
+  const decided = await request(`/api/chats/${chatId}/decisions`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "question", id: ask.id, answer: { q0: "yes" } }),
+  });
+  assert(decided.status === 204, `decision ${decided.status} ${JSON.stringify(decided.body)}`);
+  const created = await createdPromise;
+  const formId = created.body?.data?.id ?? created.body?.id;
+  assert(created.status === 200 && formId === ask.id, `question form ${created.status} ${JSON.stringify(created.body)}`);
+  const running = await untilChat(chatId, (view) => view.body.runState === "running" && view.body.waitKind == null && view.body.ask == null);
+  assert(running.body.runState === "running", "answering returns the round to running");
+  let stopPermissionPoll = false;
+  const permission = opencodeRequest(`/api/session/${encodeURIComponent(sessionID)}/permission`, {
+    method: "POST",
+    body: JSON.stringify({ action: "edit", resources: ["README.md"] }),
+  });
+  const permissionPoll = (async () => {
+    const deadline = Date.now() + 8_000;
+    while (!stopPermissionPoll && Date.now() < deadline) {
+      const view = await request(`/api/chats/${chatId}`);
+      const ask = view.body.ask as { kind?: string } | null;
+      if (view.body.runState === "needs_you" && view.body.waitKind === "permission" && ask?.kind === "permission") return view;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return null;
+  })();
+  const permissionWait = await Promise.race([
+    permission.then((body) => ({ type: "created" as const, body })),
+    permissionPoll.then((view) => ({ type: "waiting" as const, view })),
+  ]);
+  stopPermissionPoll = true;
+  if (permissionWait.type === "waiting" && permissionWait.view) {
+    const requestId = (permissionWait.view.body.ask as { id: string; action?: string; resources?: string[] }).id;
+    const permissionAsk = permissionWait.view.body.ask as { action?: string; resources?: string[] };
+    assert(permissionAsk.action === "edit" && permissionAsk.resources?.includes("README.md"), "the open chat reads the permission from opencode");
+    const listWhileWaiting = await request(`/api/workspaces/${workspaceId}/chats`);
+    assert(!JSON.stringify(listWhileWaiting.body).includes("README.md"), "the chat list does not store the permission");
+    const allow = await request(`/api/chats/${chatId}/decisions`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "permission", id: requestId, decision: "once" }),
+    });
+    assert(allow.status === 204, `permission decision ${allow.status} ${JSON.stringify(allow.body)}`);
+    await untilChat(chatId, (view) => view.body.runState === "running" && view.body.waitKind == null);
+    await permission;
+  } else if (permissionWait.type === "created") {
+    const effect = permissionWait.body.body?.data?.effect ?? permissionWait.body.body?.effect;
+    assert(effect === "allow" || effect === "deny", `permission create ${permissionWait.body.status} ${JSON.stringify(permissionWait.body.body)}`);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const afterPermission = await request(`/api/chats/${chatId}`);
+    assert(afterPermission.body.runState === "running" && afterPermission.body.waitKind == null, "an automatic permission does not pretend to wait");
+  } else {
+    throw new Error("permission was neither asked nor resolved");
+  }
+  const stopped = await request(`/api/chats/${chatId}/interrupt`, { method: "POST", body: "{}" });
+  assert(stopped.status === 200, `interrupt after wait ${stopped.status}`);
+  const idle = await untilChat(chatId, (view) => view.body.runState === "idle" && view.body.waitKind == null);
+  assert(idle.body.outcome === "interrupted", "stopping a waited round is still interrupted");
+}

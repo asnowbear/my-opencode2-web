@@ -23,6 +23,11 @@ const eventTypes = [
   "session.agent.selected",
   "session.model.selected",
   "session.renamed",
+  "permission.asked",
+  "permission.replied",
+  "form.created",
+  "form.replied",
+  "form.cancelled",
 ] as const;
 
 export type LiveEvent =
@@ -43,7 +48,86 @@ export type LiveEvent =
   | { kind: "shell"; sessionID: string; phase: "started" | "ended" }
   | { kind: "agent"; sessionID: string; agent: string }
   | { kind: "model"; sessionID: string; providerID: string; id: string }
-  | { kind: "renamed"; sessionID: string; title: string };
+  | { kind: "renamed"; sessionID: string; title: string }
+  | { kind: "wait"; sessionID: string; phase: "asked" | "settled"; waitKind: "permission" | "question" };
+
+export type AskOption = { value: string; label: string; description: string | null };
+export type AskWhen = { key: string; op: "eq" | "neq"; value: string | number | boolean };
+export type AskField = {
+  key: string;
+  type: "string" | "number" | "integer" | "boolean" | "multiselect" | "external";
+  title: string | null;
+  description: string | null;
+  required: boolean;
+  custom: boolean;
+  options: AskOption[];
+  url: string | null;
+  when: AskWhen[];
+};
+export type PendingAsk =
+  | { kind: "permission"; id: string; action: string; resources: string[]; message: string | null }
+  | { kind: "question"; id: string; title: string; fields: AskField[] };
+
+const askFieldTypes = new Set<AskField["type"]>(["string", "number", "integer", "boolean", "multiselect", "external"]);
+
+export function isQuestionMetadata(metadata: unknown) {
+  return !!metadata && typeof metadata === "object" && (metadata as { kind?: unknown }).kind === "question";
+}
+
+type ListedPermission = { id: string; action: string; resources: readonly string[]; message?: string };
+type ListedField = {
+  key: string;
+  type: string;
+  title?: string;
+  description?: string;
+  required?: boolean;
+  custom?: boolean;
+  url?: string;
+  options?: readonly { value: string; label: string; description?: string }[];
+  when?: readonly { key: string; op: string; value: string | number | boolean }[];
+};
+type ListedForm = { id: string; title: string; metadata?: unknown; fields: readonly ListedField[] };
+
+export function presentAsk(permissions: readonly ListedPermission[], forms: readonly ListedForm[]): PendingAsk | null {
+  const permission = permissions[0];
+  if (permission) {
+    return {
+      kind: "permission",
+      id: permission.id,
+      action: permission.action,
+      resources: [...permission.resources],
+      message: permission.message ?? null,
+    };
+  }
+  const form = forms.find((item) => isQuestionMetadata(item.metadata));
+  if (!form) return null;
+  const fields: AskField[] = [];
+  for (const field of form.fields) {
+    if (!askFieldTypes.has(field.type as AskField["type"])) continue;
+    const when: AskWhen[] = [];
+    for (const item of field.when ?? []) {
+      if (item.op !== "eq" && item.op !== "neq") continue;
+      if (typeof item.value !== "string" && typeof item.value !== "number" && typeof item.value !== "boolean") continue;
+      when.push({ key: item.key, op: item.op, value: item.value });
+    }
+    fields.push({
+      key: field.key,
+      type: field.type as AskField["type"],
+      title: field.title ?? null,
+      description: field.description ?? null,
+      required: field.required === true,
+      custom: field.custom === true,
+      url: field.url ?? null,
+      options: (field.options ?? []).map((option) => ({
+        value: option.value,
+        label: option.label,
+        description: option.description ?? null,
+      })),
+      when,
+    });
+  }
+  return { kind: "question", id: form.id, title: form.title, fields };
+}
 
 export type OpencodeFailure = { tag?: string; status?: number; message: string };
 
@@ -191,6 +275,46 @@ export function bindClient(client: OpenCodeClient) {
     interrupt(sessionID: string) {
       return client.session.interrupt({ sessionID, resume: false });
     },
+    async countWaits(sessionID: string) {
+      const [permissions, forms] = await Promise.all([
+        client.permission.list({ sessionID }),
+        client.session.form.list({ sessionID }),
+      ]);
+      return {
+        permissions: permissions.length,
+        questions: forms.filter((form) => isQuestionMetadata(form.metadata)).length,
+      };
+    },
+    async pendingAsk(sessionID: string) {
+      const [permissions, forms] = await Promise.all([
+        client.permission.list({ sessionID }),
+        client.session.form.list({ sessionID }),
+      ]);
+      return presentAsk(permissions, forms);
+    },
+    replyPermission(sessionID: string, requestID: string, decision: "once" | "always" | "reject") {
+      return client.permission.reply({ sessionID, requestID, decision });
+    },
+    replyQuestion(sessionID: string, formID: string, answer: Record<string, string | number | boolean | string[]>) {
+      return client.session.form.reply({ sessionID, formID, answer });
+    },
+    cancelQuestion(sessionID: string, formID: string) {
+      return client.session.form.cancel({ sessionID, formID });
+    },
+    async dismissWaits(sessionID: string) {
+      const [permissions, forms] = await Promise.all([
+        client.permission.list({ sessionID }).catch(() => []),
+        client.session.form.list({ sessionID }).catch(() => []),
+      ]);
+      await Promise.all([
+        ...permissions.map((request) =>
+          client.permission.reply({ sessionID, requestID: request.id, decision: "reject" }).catch(() => undefined),
+        ),
+        ...forms
+          .filter((form) => isQuestionMetadata(form.metadata))
+          .map((form) => client.session.form.cancel({ sessionID, formID: form.id }).catch(() => undefined)),
+      ]);
+    },
     switchAgent(sessionID: string, agent: string) {
       return client.session.switchAgent({ sessionID, agent });
     },
@@ -208,7 +332,7 @@ export function bindClient(client: OpenCodeClient) {
   };
 }
 
-function mapEvent(event: { type: string; data?: Record<string, unknown> }): LiveEvent | null {
+export function mapEvent(event: { type: string; data?: Record<string, unknown> }): LiveEvent | null {
   const data = event.data ?? {};
   const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
   switch (event.type) {
@@ -265,6 +389,25 @@ function mapEvent(event: { type: string; data?: Record<string, unknown> }): Live
     }
     case "session.renamed":
       return { kind: "renamed", sessionID, title: String(data.title ?? "") };
+    case "permission.asked":
+      return { kind: "wait", sessionID, phase: "asked", waitKind: "permission" };
+    case "permission.replied":
+      return { kind: "wait", sessionID, phase: "settled", waitKind: "permission" };
+    case "form.created": {
+      const form = data.form;
+      if (!form || typeof form !== "object") return null;
+      const pending = form as { sessionID?: unknown; metadata?: unknown };
+      if (!isQuestionMetadata(pending.metadata)) return null;
+      return {
+        kind: "wait",
+        sessionID: typeof pending.sessionID === "string" ? pending.sessionID : "",
+        phase: "asked",
+        waitKind: "question",
+      };
+    }
+    case "form.replied":
+    case "form.cancelled":
+      return { kind: "wait", sessionID, phase: "settled", waitKind: "question" };
     default:
       return null;
   }
