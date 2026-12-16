@@ -5,12 +5,16 @@ import { runBusTests } from "./bus.test.js";
 import { env } from "./env.js";
 import { runPendingTests } from "./pending.test.js";
 import { runLiveTextTests } from "../../web/src/lib/live.test.js";
+import { runTaskMarkTests } from "./tasks.test.js";
 import { runWaitTests } from "./wait.test.js";
+import { runToolTests } from "../../web/src/lib/tools.test.js";
 
 runBusTests();
 runPendingTests();
 runLiveTextTests();
 runWaitTests();
+runTaskMarkTests();
+runToolTests();
 
 const base = process.env.HARBOR_URL ?? `http://127.0.0.1:${env.harborPort}`;
 
@@ -94,6 +98,7 @@ assert(interrupted.status === 200, `interrupt ${interrupted.status}`);
 const after = await request(`/api/chats/${chat.body.id}`);
 assert(after.body.runState === "idle", `run_state after interrupt is ${after.body.runState}`);
 assert(Array.isArray(after.body.pending), "pending is an array");
+await assertTasks(workspace.body.id, chat.body.id);
 
 const wsBase = base.replace(/^http/, "ws");
 const open = new WebSocket(`${wsBase}/api/ws`);
@@ -134,6 +139,88 @@ assert(invalidCode === 1008, `invalid hello closed ${invalidCode}`);
 
 console.log("harbor check passed");
 console.log(JSON.stringify({ workspace: workspace.body.id, chat: chat.body.id, clientId, opencode: health.body.opencode.version }));
+
+async function assertTasks(workspaceId: string, chatId: string) {
+  const missing = await request(`/api/workspaces/${workspaceId}/tasks`, { method: "POST", body: JSON.stringify({}) });
+  assert(missing.status === 400, `task create without chat ${missing.status}`);
+  const created = await request(`/api/workspaces/${workspaceId}/tasks`, {
+    method: "POST",
+    body: JSON.stringify({ chatId }),
+  });
+  assert(created.status === 200 && created.body.id && created.body.chatId === chatId, `task ${created.status} ${JSON.stringify(created.body)}`);
+  assert(created.body.mark === null, "a new task has no human mark");
+  assert(!("runState" in created.body) && !("status" in created.body), "a task does not own a run state");
+  assert(created.body.chat?.runState === "idle", `task progress follows the chat, got ${created.body.chat?.runState}`);
+  assert(!JSON.stringify(created.body).includes("secret") && !("input" in created.body) && !("arguments" in created.body), "a task does not carry tool parameters");
+  const again = await request(`/api/workspaces/${workspaceId}/tasks`, {
+    method: "POST",
+    body: JSON.stringify({ chatId }),
+  });
+  assert(again.status === 200 && again.body.id === created.body.id, "tracking the same chat again does not create a second task");
+  const parallel = await request(`/api/tasks/${created.body.id}/mark`, {
+    method: "POST",
+    body: JSON.stringify({ mark: "running" }),
+  });
+  assert(parallel.status === 400, `a task mark cannot be a run state ${parallel.status}`);
+  const chatBefore = await request(`/api/chats/${chatId}`);
+  const marked = await request(`/api/tasks/${created.body.id}/mark`, {
+    method: "POST",
+    body: JSON.stringify({ mark: "completed", runState: "failed" }),
+  });
+  assert(marked.status === 200 && marked.body.mark === "completed" && marked.body.completedAt && marked.body.cancelledAt === null, `complete ${marked.status} ${JSON.stringify(marked.body)}`);
+  assert(!("runState" in marked.body), "completing a task still does not store a run state");
+  const chatAfter = await request(`/api/chats/${chatId}`);
+  assert(chatAfter.body.runState === chatBefore.body.runState, "marking a task does not change the chat run state");
+  const listed = await request(`/api/workspaces/${workspaceId}/tasks`);
+  const found = (listed.body ?? []).find((task: { id?: string; mark?: string; chat?: { runState?: string } }) => task.id === created.body.id);
+  assert(listed.status === 200 && found?.mark === "completed" && found.chat?.runState === chatAfter.body.runState, "the task stays listed with the chat's run state");
+  const cancelled = await request(`/api/tasks/${created.body.id}/mark`, {
+    method: "POST",
+    body: JSON.stringify({ mark: "cancelled" }),
+  });
+  assert(cancelled.status === 200 && cancelled.body.mark === "cancelled" && cancelled.body.completedAt === null && cancelled.body.cancelledAt, `cancel ${JSON.stringify(cancelled.body)}`);
+  const reopened = await request(`/api/tasks/${created.body.id}/mark`, {
+    method: "POST",
+    body: JSON.stringify({ mark: "open" }),
+  });
+  assert(reopened.status === 200 && reopened.body.mark === null && reopened.body.completedAt === null && reopened.body.cancelledAt === null, `reopen ${JSON.stringify(reopened.body)}`);
+  const unknown = await request(`/api/tasks/${crypto.randomUUID()}/mark`, {
+    method: "POST",
+    body: JSON.stringify({ mark: "completed" }),
+  });
+  assert(unknown.status === 404, `missing task ${unknown.status}`);
+  const foreign = await request(`/api/workspaces/${workspaceId}/tasks`, {
+    method: "POST",
+    body: JSON.stringify({ chatId: crypto.randomUUID() }),
+  });
+  assert(foreign.status === 404, `missing chat ${foreign.status}`);
+  await assertViewerCannotWrite(workspaceId, chatId, created.body.id);
+}
+
+async function assertViewerCannotWrite(workspaceId: string, chatId: string, taskId: string) {
+  const { db, sql } = await import("./db.js");
+  const { and, eq } = await import("drizzle-orm");
+  const { DEV_USER_ID, members } = await import("@harbor/db");
+  const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, DEV_USER_ID));
+  try {
+    await db.update(members).set({ role: "viewer" }).where(where);
+    const deniedMark = await request(`/api/tasks/${taskId}/mark`, {
+      method: "POST",
+      body: JSON.stringify({ mark: "completed" }),
+    });
+    assert(deniedMark.status === 403, `viewer mark ${deniedMark.status}`);
+    const deniedCreate = await request(`/api/workspaces/${workspaceId}/tasks`, {
+      method: "POST",
+      body: JSON.stringify({ chatId }),
+    });
+    assert(deniedCreate.status === 403, `viewer track ${deniedCreate.status}`);
+    const listed = await request(`/api/workspaces/${workspaceId}/tasks`);
+    assert(listed.status === 200 && Array.isArray(listed.body), `viewer can list tasks ${listed.status}`);
+  } finally {
+    await db.update(members).set({ role: "owner" }).where(where);
+    await sql.end({ timeout: 5 });
+  }
+}
 
 async function opencodeRequest(path: string, init?: RequestInit) {
   const authorization = `Basic ${Buffer.from(`opencode:${env.opencodePassword}`).toString("base64")}`;

@@ -1,15 +1,16 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, ilike, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, isNull, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { DEV_USER_ID, chats, members, promptAccepts, workspaces } from "@harbor/db";
+import { DEV_USER_ID, chats, members, promptAccepts, tasks, workspaces } from "@harbor/db";
 import { isConflict, readFailure } from "@harbor/opencode";
 import { attachChatSocket } from "./bus.js";
 import { db, sql } from "./db.js";
 import { pendingQueues } from "./pending.js";
 import { opencode, runtimeStatus } from "./runtime.js";
+import { isUniqueViolation, taskMark } from "./tasks.js";
 
 const uuid = z.string().uuid();
 
@@ -98,6 +99,67 @@ export async function registerRoutes(app: FastifyInstance) {
     return listed.data
       .filter((model) => model.enabled)
       .map((model) => ({ id: model.modelID, providerID: model.providerID, name: model.name }));
+  });
+
+  app.get("/api/workspaces/:id/tasks", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    await requireWorkspace(params.id);
+    const rows = await taskRows(eq(tasks.workspaceId, params.id));
+    return rows.map(presentTask).sort((a, b) => {
+      const rank = (mark: string | null) => (mark === "completed" ? 1 : mark === "cancelled" ? 2 : 0);
+      const byMark = rank(a.mark) - rank(b.mark);
+      if (byMark !== 0) return byMark;
+      if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+      return a.id < b.id ? -1 : 1;
+    });
+  });
+
+  app.post("/api/workspaces/:id/tasks", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z.object({ chatId: uuid }).parse(request.body);
+    await requireWorkspace(params.id);
+    const chat = await requireChat(body.chatId);
+    if (chat.workspaceId !== params.id) throw notFound("chat not found");
+    const member = await requireMember(params.id);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    const existing = await taskRows(eq(tasks.chatId, chat.id));
+    if (existing[0]) return presentTask(existing[0]);
+    try {
+      await db.insert(tasks).values({
+        id: randomUUID(),
+        workspaceId: chat.workspaceId,
+        chatId: chat.id,
+        createdBy: DEV_USER_ID,
+      });
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+    }
+    const created = await taskRows(eq(tasks.chatId, chat.id));
+    const row = created[0];
+    if (!row) throw notFound("task not found");
+    return presentTask(row);
+  });
+
+  app.post("/api/tasks/:id/mark", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z.object({ mark: z.enum(["completed", "cancelled", "open"]) }).parse(request.body);
+    const rows = await taskRows(eq(tasks.id, params.id));
+    const task = rows[0];
+    if (!task) throw notFound("task not found");
+    const member = await requireMember(task.workspaceId);
+    if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
+    const now = new Date();
+    await db
+      .update(tasks)
+      .set({
+        completedAt: body.mark === "completed" ? now : null,
+        cancelledAt: body.mark === "cancelled" ? now : null,
+      })
+      .where(eq(tasks.id, task.id));
+    const updated = await taskRows(eq(tasks.id, task.id));
+    const row = updated[0];
+    if (!row) throw notFound("task not found");
+    return presentTask(row);
   });
 
   app.get("/api/chats/:id", async (request) => {
@@ -284,6 +346,63 @@ export async function registerRoutes(app: FastifyInstance) {
   app.get("/api/ws", { websocket: true }, (socket) => {
     attachChatSocket(socket);
   });
+}
+
+function taskRows(where: SQL | undefined) {
+  return db
+    .select({
+      id: tasks.id,
+      workspaceId: tasks.workspaceId,
+      chatId: tasks.chatId,
+      completedAt: tasks.completedAt,
+      cancelledAt: tasks.cancelledAt,
+      createdAt: tasks.createdAt,
+      title: chats.title,
+      runState: chats.runState,
+      waitKind: chats.waitKind,
+      outcome: chats.outcome,
+    })
+    .from(tasks)
+    .innerJoin(chats, eq(chats.id, tasks.chatId))
+    .where(where);
+}
+
+function presentTask(row: {
+  id: string;
+  workspaceId: string;
+  chatId: string;
+  completedAt: Date | null;
+  cancelledAt: Date | null;
+  createdAt: Date;
+  title: string | null;
+  runState: string;
+  waitKind: string | null;
+  outcome: string | null;
+}) {
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    chatId: row.chatId,
+    mark: taskMark(row),
+    completedAt: iso(row.completedAt),
+    cancelledAt: iso(row.cancelledAt),
+    createdAt: row.createdAt.toISOString(),
+    chat: {
+      id: row.chatId,
+      title: row.title,
+      runState: row.runState,
+      waitKind: row.waitKind,
+      outcome: row.outcome,
+    },
+  };
+}
+
+function iso(value: Date | null) {
+  return value ? value.toISOString() : null;
+}
+
+function notFound(message: string) {
+  return Object.assign(new Error(message), { statusCode: 404 });
 }
 
 async function pendingFor(chat: { id: string; opencodeSessionId: string }) {

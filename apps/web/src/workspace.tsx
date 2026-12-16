@@ -6,8 +6,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { harborApi, type AskField, type Chat, type PendingAsk, type RunState, type TranscriptMessage } from "@/lib/api";
 import { applyTextFrame, mergeLiveText, type LiveText } from "@/lib/live";
-
-type LiveTool = { id: string; name?: string; status: string };
+import { applyLiveTool, toolsInRound, type RoundTool } from "@/lib/tools";
 
 const LIVE_KEY = "harbor.live";
 
@@ -66,7 +65,7 @@ export function WorkspaceScreen() {
   const lastSeq = useRef(restored.current.seq);
   const [texts, setTexts] = useState<Record<string, LiveText>>(restored.current.texts);
   const textsRef = useRef(texts);
-  const [tools, setTools] = useState<LiveTool[]>([]);
+  const [tools, setTools] = useState<RoundTool[]>([]);
   const chatIdRef = useRef(params.chatId);
   chatIdRef.current = params.chatId;
   const chatIds = chats.data?.map((chat) => chat.id).join(",") ?? "";
@@ -162,11 +161,13 @@ export function WorkspaceScreen() {
           if (frame.type === "text.ended") void queryClient.invalidateQueries({ queryKey: ["messages", frame.chatId] });
         }
         if (frame.type === "tool" && frame.chatId === chatIdRef.current && frame.payload.id) {
-          setTools((current) => {
-            const next = current.filter((tool) => tool.id !== frame.payload.id);
-            next.push({ id: frame.payload.id!, name: frame.payload.name, status: frame.payload.status ?? "streaming" });
-            return next.slice(-8);
-          });
+          setTools((current) =>
+            applyLiveTool(current, {
+              id: frame.payload.id!,
+              name: frame.payload.name,
+              status: frame.payload.status ?? "streaming",
+            }),
+          );
         }
       };
       socket.onclose = () => {
@@ -208,13 +209,13 @@ export function WorkspaceScreen() {
           {health.data?.opencode.healthy ? `OpenCode ${health.data.opencode.version}` : "OpenCode 未就绪"}
         </span>
       </header>
-      <aside className="border-r border-border">
+      <aside className="grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)_minmax(9rem,40%)] overflow-hidden border-r border-border">
         <div className="p-3">
           <Button className="w-full" onClick={() => createChat.mutate()} disabled={createChat.isPending || !health.data?.opencode.healthy}>
             新建聊天
           </Button>
         </div>
-        <ScrollArea className="h-[calc(100%-60px)]">
+        <ScrollArea className="h-full min-h-0">
           <ul className="flex flex-col gap-1 px-2 pb-4">
             {chats.data?.map((chat) => (
               <li key={chat.id}>
@@ -230,6 +231,12 @@ export function WorkspaceScreen() {
             ))}
           </ul>
         </ScrollArea>
+        <TaskRail
+          workspaceId={workspaceId}
+          chatId={params.chatId}
+          chats={chats.data}
+          canWrite={workspaces.data.find((item) => item.id === workspaceId)?.role !== "viewer"}
+        />
       </aside>
       <section className="min-w-0">
         {active ? (
@@ -425,12 +432,18 @@ function AssistantBubble({ text, reasoning }: { text: string; reasoning: string 
   );
 }
 
-function RoundAside({ chat, tools, canWrite }: { chat: Chat | null; tools: LiveTool[]; canWrite: boolean }) {
+function RoundAside({ chat, tools, canWrite }: { chat: Chat | null; tools: RoundTool[]; canWrite: boolean }) {
   const detail = useQuery({
     queryKey: ["chat", chat?.id],
     queryFn: () => harborApi.chat(chat!.id),
     enabled: Boolean(chat),
   });
+  const messages = useQuery({
+    queryKey: ["messages", chat?.id],
+    queryFn: () => harborApi.messages(chat!.id),
+    enabled: Boolean(chat),
+  });
+  const shown = toolsInRound(chat ? messages.data?.data : undefined, chat ? tools : []);
   const ask = chat?.runState === "needs_you" && detail.data?.runState === "needs_you" ? detail.data.ask ?? null : null;
   const readingAsk = chat?.runState === "needs_you" && !ask && !detail.isError;
   return (
@@ -443,8 +456,8 @@ function RoundAside({ chat, tools, canWrite }: { chat: Chat | null; tools: LiveT
       {chat?.runState === "needs_you" && !ask && detail.isError ? <p className="mt-3 text-xs text-muted-foreground">暂时读不到要确认的内容</p> : null}
       <Separator className="my-4" />
       <ul className="space-y-2 text-sm">
-        {tools.length === 0 ? <li className="text-muted-foreground">还没有工具调用</li> : null}
-        {tools.map((tool) => (
+        {shown.length === 0 ? <li className="text-muted-foreground">还没有工具调用</li> : null}
+        {shown.map((tool) => (
           <li key={tool.id} className="rounded-md bg-muted px-2 py-1.5">
             <div className="truncate">{tool.name || tool.id}</div>
             <div className="text-xs text-muted-foreground">{tool.status}</div>
@@ -452,6 +465,104 @@ function RoundAside({ chat, tools, canWrite }: { chat: Chat | null; tools: LiveT
         ))}
       </ul>
     </aside>
+  );
+}
+
+function TaskRail({
+  workspaceId,
+  chatId,
+  chats,
+  canWrite,
+}: {
+  workspaceId: string;
+  chatId?: string;
+  chats: Chat[] | undefined;
+  canWrite: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const tasks = useQuery({
+    queryKey: ["tasks", workspaceId],
+    queryFn: () => harborApi.tasks(workspaceId),
+    refetchInterval: 3000,
+  });
+  const [error, setError] = useState<string | null>(null);
+  const create = useMutation({
+    mutationFn: () => harborApi.createTask(workspaceId, chatId!),
+    onSuccess: async () => {
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["tasks", workspaceId] });
+    },
+    onError: () => setError("没有记下"),
+  });
+  const mark = useMutation({
+    mutationFn: (input: { id: string; mark: "completed" | "cancelled" | "open" }) => harborApi.markTask(input.id, input.mark),
+    onSuccess: async () => {
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["tasks", workspaceId] });
+    },
+    onError: () => setError("没有记下"),
+  });
+  const current = tasks.data?.find((task) => task.chatId === chatId);
+  const ordered = tasks.data ?? [];
+  return (
+    <section className="flex h-full min-h-0 flex-col border-t border-border">
+      <div className="px-3 pt-2 text-xs font-medium text-muted-foreground">任务</div>
+      {canWrite && chatId ? (
+        <div className="px-3 py-2">
+          {current?.mark ? (
+            <Button type="button" size="sm" variant="secondary" className="w-full" disabled={mark.isPending} onClick={() => mark.mutate({ id: current.id, mark: "open" })}>
+              重新打开
+            </Button>
+          ) : (
+            <Button type="button" size="sm" variant="secondary" className="w-full" disabled={create.isPending || Boolean(current)} onClick={() => create.mutate()}>
+              {current ? "已在跟踪" : "跟踪当前聊天"}
+            </Button>
+          )}
+        </div>
+      ) : (
+        <div className="h-2" />
+      )}
+      <ScrollArea className="min-h-0 flex-1">
+        <ul className="flex flex-col gap-1 px-2 pb-3">
+          {ordered.length === 0 ? <li className="px-2 text-xs text-muted-foreground">{chatId ? "还没有任务" : "打开一条聊天后可以跟踪"}</li> : null}
+          {ordered.map((task) => {
+            const live = chats?.find((item) => item.id === task.chatId);
+            const progress = live ?? task.chat;
+            const markLabel = task.mark === "completed" ? " · 已完成" : task.mark === "cancelled" ? " · 已取消" : "";
+            return (
+              <li key={task.id} className={`rounded-md ${task.chatId === chatId ? "bg-accent" : ""}`}>
+                <Link to="/w/$workspaceId/c/$chatId" params={{ workspaceId, chatId: task.chatId }} className="block rounded-md px-2 py-2 text-sm hover:bg-accent">
+                  <div className="truncate">{progress.title || "新聊天"}</div>
+                  <div className="mt-1 text-xs text-muted-foreground">
+                    {statusLabel(progress)}
+                    {markLabel}
+                  </div>
+                </Link>
+                {canWrite ? (
+                  <div className="flex gap-1 px-2 pb-2">
+                    {task.mark ? (
+                      <Button type="button" size="sm" variant="ghost" disabled={mark.isPending} onClick={() => mark.mutate({ id: task.id, mark: "open" })}>
+                        重新打开
+                      </Button>
+                    ) : (
+                      <>
+                        <Button type="button" size="sm" variant="ghost" disabled={mark.isPending} onClick={() => mark.mutate({ id: task.id, mark: "completed" })}>
+                          完成
+                        </Button>
+                        <Button type="button" size="sm" variant="ghost" disabled={mark.isPending} onClick={() => mark.mutate({ id: task.id, mark: "cancelled" })}>
+                          取消
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      </ScrollArea>
+      {error ? <p className="px-3 pb-2 text-xs text-destructive">{error}</p> : null}
+    </section>
   );
 }
 

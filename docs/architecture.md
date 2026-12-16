@@ -20,7 +20,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 
 ## 数据
 
-迁移在 `packages/db/drizzle/0001_init.sql`，类型在 `packages/db/src/schema.ts`。后续改表加新的迁移，不要改已经应用到库里的 `0001`。
+迁移在 `packages/db/drizzle/`，类型在 `packages/db/src/schema.ts`。后续改表加新的迁移，不要改已经应用到库里的文件。
 
 | 表 | 作用 |
 | --- | --- |
@@ -30,10 +30,11 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 | `chats` | 工作台里的一条聊天。`opencode_session_id` 唯一。列表索引是 `(workspace_id, archived_at, last_event_at desc)`。 |
 | `prompt_accepts` | 一次发送的接受记录。主键是浏览器传来的 `clientId`，另有唯一约束 `(chat_id, id)`。 |
 | `settings` | 按 `scope`（`user` 或 `workspace`）、`scope_id`、`key` 存 jsonb。HC-1 不读写。 |
+| `tasks` | 人跟踪的一件事。指向一个工作区和一条聊天，`chat_id` 唯一。`completed_at` 与 `cancelled_at` 至多一个有值，表示人标成完成或取消。不保存运行状态，也不保存工具参数。 |
 
 聊天上已经留好、但还没有业务写入的列：`parent_chat_id`、`archived_at`。`run_state` 的 `needs_you` 在 HC-3 写入。旁边的 `wait_kind` 只在这个状态有值，取值 `permission`（等待许可）或 `question`（等待回答），离开 `needs_you` 时清掉。决定的正文不进这张表。
 
-删除工作区级联删除成员和聊天，删除聊天级联删除 `prompt_accepts`。OpenCode 那边的 session 不会跟着删。以后做删除，要单独决定 session 是否保留。
+删除工作区级联删除成员、聊天和任务，删除聊天级联删除 `prompt_accepts` 和它的任务。OpenCode 那边的 session 不会跟着删。以后做删除，要单独决定 session 是否保留。
 
 ## 发送只生效一次
 
@@ -93,6 +94,9 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 - `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。
 - `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
 - `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
+- `GET /api/workspaces/:id/tasks`：当前工作区的任务。每项带上它指向的聊天的 `title`、`run_state`、`wait_kind`、`outcome`。未标记的排在前面。没有运行状态字段，也没有工具参数。
+- `POST /api/workspaces/:id/tasks`：`{ chatId }`。聊天必须属于这个工作区。这条聊天已经有任务时返回原来的那条。`viewer` 返回 403。
+- `POST /api/tasks/:id/mark`：`{ mark: "completed" | "cancelled" | "open" }`。只改人的标记，不改聊天的 `run_state`。`open` 把两个时间都清掉。`viewer` 返回 403。
 - `GET /api/chats/:id`：聊天行，外加 `pending` 和 `ask`。`pending` 是 `prompt_accepts` 里 `delivery=queue`、`status=accepted`、且还没出现在 OpenCode 消息列表中的发送。每项是 `{ clientId, opencodeMessageId, text }`。正文不另存；inbox 里还能读到时带上 `text`，否则 `text` 为 null。`ask` 只在 `needs_you` 时向 OpenCode 读当前这一条许可或提问，不落库；不是这个状态时为 null。有许可时先给出许可。
 - `POST /api/chats/:id/decisions`：把决定原样交给 OpenCode。许可是 `{ kind: "permission", id, decision: "once" | "always" | "reject" }`，提问是 `{ kind: "question", id, answer }` 或 `{ kind: "question", id, dismiss: true }`。成功是 204。Harbor 不保存正文。`viewer` 返回 403。
 - `POST /api/chats/:id/interrupt`：若当前是 `needs_you`，先拒绝还没处理的许可并取消提问，再 `session.interrupt({ resume: false })`。聊天改为 `idle`，outcome `interrupted`，`wait_kind` 清掉。
@@ -108,7 +112,9 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 
 打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
 
-右栏的工具列表只来自这一次连接里收到的 `tool` 帧，包括补放还留在内存里的帧。刷新后如果游标接不上，不从消息里的 tool part 重建。历史里的工具显示在转录的助手消息下面。
+左栏下半是任务。跟踪当前聊天会记下工作区和聊天；换一条聊天或回到工作区首页，任务还在，进度仍是那条聊天的运行状态。完成、取消、重新打开只改标记。
+
+右栏的实时工具来自这一次连接里收到的 `tool` 帧，包括补放还留在内存里的帧。刷新后，或序号接不上而重新拉到消息列表时，这一轮已经落在消息里的工具从 tool part 读取名字和状态，接上还在流动的帧。不读取、也不保存工具参数。更早一轮的工具留在转录里，不进右栏。
 
 `needs_you` 时右栏在工具列表之上显示类别，并给出当前这一条许可或提问。类别来自 `chats.wait_kind`，刷新后还在；正文每次向 OpenCode 读。提交决定不另开聊天。
 
@@ -119,3 +125,4 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 - 不根据页面是否打开来决定一轮是否继续。
 - 不把一个工作区做成一个 OpenCode 进程，除非以后的切片明确改掉「一个 API 进程一个 serve」。
 - 不把 `needs_you`、归档、子聊天写成第二套状态；用已经在 `chats` 上的列。
+- 不给任务另做一套运行状态。完成和取消只是人的标记。
