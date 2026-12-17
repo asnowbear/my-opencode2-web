@@ -61,7 +61,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 2. 对 `chatId:clientId` 取 `pg_advisory_lock(hashtextextended(key, 0))`。锁在归还连接时用同一条连接解开。
 3. 已有 `accepted` 且已经写下 `opencode_message_id` 的记录：直接返回那条，不再调用 OpenCode。同一个 `clientId` 用在另一条聊天上返回 409 `client_id_reused`。
 4. 没有记录就先插入 `accepted`。聊天不在 `running` 或 `needs_you` 时，`delivery` 强制为 `prompt`，忽略调用方传来的 steer 或 queue。
-5. 调用 `session.prompt`。metadata 里带 `harborClientId` 和 `actorId`。成功后把 OpenCode 的消息 id 写回 `prompt_accepts`。聊天不是 `needs_you` 时改为 `running`，并清掉 outcome；已经在等确认时保持 `needs_you` 和 `wait_kind`。没有标题时用文本前 80 字。
+5. 调用 `session.prompt`。metadata 里带 `harborClientId` 和 `actorId`。`actorId` 是当前登录用户，同一人写入 `prompt_accepts.actor_id`。成功后把 OpenCode 的消息 id 写回 `prompt_accepts`。聊天不是 `needs_you` 时改为 `running`，并清掉 outcome；已经在等确认时保持 `needs_you` 和 `wait_kind`。没有标题时用文本前 80 字。
 6. OpenCode 返回 409、`ConflictError` 或 `SessionBusyError` 时，用 `harborClientId` 在 inbox 和最近的用户消息里找回那条，找回了就当作这次发送已经生效。找不到才把记录标成 `rejected` 并返回 502。
 
 验收脚本 `pnpm --filter @harbor/api check` 用同一个 `clientId` 发两次，断言只有一条用户消息。改发送路径时要保持这个结果。
@@ -89,22 +89,29 @@ OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`a
 
 其他 form 不改变运行状态。提问就是 OpenCode 里 `metadata.kind` 为 `question` 的 form。
 
-文本、思考、工具和 shell 的权威记录是 OpenCode 的消息，不是 Harbor。转发只为了让开着的页面不用轮询。`GET /api/chats/:id/messages` 按时间正序向 OpenCode 要一页，`cursor` 原样往下传。
+文本、思考、工具和 shell 的权威记录是 OpenCode 的消息，不是 Harbor。转发只为了让开着的页面不用轮询。`GET /api/chats/:id/messages` 按时间正序向 OpenCode 要一页，`cursor` 原样往下传。响应另外带 `actors`：这一页用户消息的发送者，从 user id 映射到 `{ id, name }`。名字读 `users`。`actorId` 优先用 OpenCode metadata 里已经写下的值，缺了再用 `prompt_accepts.actor_id`。正文仍不进 Harbor。
 
 内部总线在 `apps/api/src/bus.ts`，只活在这个 API 进程的内存里。帧的形状是 `{ seq, chatId, type, payload }`。`seq` 从 1 起在本进程内单调递增，不写进 Postgres。最近 2000 帧留在内存里供补放。
 
-WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], afterSeq? }`。`afterSeq` 缺省或为 `0` 表示页面没有游标，不补历史，之后只推新帧。大于 0、且内存里还留着紧接着的帧时，按 `seq` 补上这些聊天错过的帧。补不上时（`afterSeq` 超过本进程的序号，或需要的帧已经被挤出内存，包括订阅者曾因积压超过 200 帧被 1013 关掉后又落得太远）服务端先发 `{ seq, chatId: null, type: "gap", payload: { afterSeq } }`，然后继续推新帧。`seq` 是页面应接上的游标。页面收到 `gap` 就丢掉内存里的增量，重新拉 `GET /api/chats/:id/messages`。转录以消息列表为准，不把补放当成另一份记录。非法的 hello 用 1008 关掉。
+WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], afterSeq? }`。连接要带着登录 cookie。没有登录，服务端用 1008 关掉。hello 里的聊天都必须属于当前用户所在的工作区，否则同样 1008。两个人订阅同一条聊天时，帧仍从这一个进程的总线推出去。`afterSeq` 缺省或为 `0` 表示页面没有游标，不补历史，之后只推新帧。大于 0、且内存里还留着紧接着的帧时，按 `seq` 补上这些聊天错过的帧。补不上时（`afterSeq` 超过本进程的序号，或需要的帧已经被挤出内存，包括订阅者曾因积压超过 200 帧被 1013 关掉后又落得太远）服务端先发 `{ seq, chatId: null, type: "gap", payload: { afterSeq } }`，然后继续推新帧。`seq` 是页面应接上的游标。页面收到 `gap` 就丢掉内存里的增量，重新拉 `GET /api/chats/:id/messages`。转录以消息列表为准，不把补放当成另一份记录。非法的 hello 用 1008 关掉。
 
 ## HTTP
 
 除了上面的发送和消息，路由是：
 
-- `GET /api/health`：进程在不在，以及 OpenCode 是否健康。
-- `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。
+- `GET /api/health`：进程在不在，以及 OpenCode 是否健康。不用登录。
+- `POST /api/login`：`{ email, name? }`。邮箱已有对应用户就登录，没有就建一行；`name` 只在新建时使用。响应是 `{ id, email, name }`，并设置 HttpOnly cookie。不存口令，也不另做会话表。签名密钥是 `HARBOR_AUTH_SECRET`，样例在 `.env.example`。
+- `POST /api/logout`：清掉登录 cookie，204。退出之后浏览器不再带这个 cookie；Harbor 没有一份可以吊销的会话名单。
+- `GET /api/me`：当前用户。未登录 401。
+- `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。创建者成为 `owner`。
 - `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
 - `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
-- `GET /api/settings/user`、`PUT /api/settings/user`：当前用户的个人设置。`PUT` 正文是 `{ "key": "transcript.reasoning", "value": { "open": true } }`。返回 `{ "scope": "user", "settings": { ... } }`。
+- `GET /api/settings/user`、`PUT /api/settings/user`：当前登录用户的个人设置。`PUT` 正文是 `{ "key": "transcript.reasoning", "value": { "open": true } }`。返回 `{ "scope": "user", "settings": { ... } }`。
 - `GET /api/workspaces/:id/settings`、`PUT /api/workspaces/:id/settings`：工作区设置。不是成员返回 404。`PUT` 正文是 `{ "key": "header.note", "value": { "text": "..." } }`。`editor` 和 `viewer` 返回 403，读的时候只看到影响界面的项。未知 key、写错 scope，或值的形状不对，返回 400。
+- `GET /api/workspaces/:id/members`：这个工作区的成员，`{ userId, email, name, role }`。不是成员时 404。
+- `POST /api/workspaces/:id/members`：`{ email, role }` 邀请。只插入 `members`；人还不存在时先补一行 `users`。只有 `owner`。已是成员返回 409 `already_member`。`editor` 和 `viewer` 返回 403。
+- `POST /api/workspaces/:id/members/:userId`：`{ role }` 改角色。只有 `owner`。改完会没有 `owner` 时返回 409 `last_owner`。
+- `DELETE /api/workspaces/:id/members/:userId`：移出成员。只有 `owner`。不能移出最后一个 `owner`，同样是 409 `last_owner`。成功是 204。
 - `GET /api/workspaces/:id/tasks`：当前工作区的任务。每项带上它指向的聊天的 `title`、`run_state`、`wait_kind`、`outcome`。未标记的排在前面。没有运行状态字段，也没有工具参数。
 - `POST /api/workspaces/:id/tasks`：`{ chatId }`。聊天必须属于这个工作区。这条聊天已经有任务时返回原来的那条。`viewer` 返回 403。
 - `POST /api/tasks/:id/mark`：`{ mark: "completed" | "cancelled" | "open" }`。只改人的标记，不改聊天的 `run_state`。`open` 把两个时间都清掉。`viewer` 返回 403。
@@ -113,7 +120,7 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 - `POST /api/chats/:id/interrupt`：若当前是 `needs_you`，先拒绝还没处理的许可并取消提问，再 `session.interrupt({ resume: false })`。聊天改为 `idle`，outcome `interrupted`，`wait_kind` 清掉。
 - `POST /api/chats/:id/agent`、`POST /api/chats/:id/model`：切换并写回聊天行，成功是 204。
 
-当前用户写死为 `DEV_USER_ID`。`requireMember` 找不到成员时返回 404，不暴露工作区是否存在。换成真正的登录时，只替换「当前用户是谁」，成员检查和 403 留在原地。
+当前用户来自登录 cookie。`requireMember` 找不到成员时返回 404，不暴露工作区是否存在。`viewer` 的写操作返回 403。除了健康检查、登录和退出，请求都要先认出这个人。
 
 请求体不合法返回 400 `{ error: "invalid_request", issues }`。`root_path` 不是绝对路径、目录不存在或不是目录，返回 400。
 
@@ -123,7 +130,7 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 
 `/w/$workspaceId/settings` 的中栏是设置。个人项决定思考过程是否默认展开，人仍可以收起或展开。工作区项是名称旁边的一行说明，只有所有者能改。模型一节说明密钥在 OpenCode 配置，页面上没有密钥输入框。
 
-打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
+打开页面要先登录。打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。用户消息标出发送者的名字。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
 
 左栏下半是任务。跟踪当前聊天会记下工作区和聊天；换一条聊天或回到工作区首页，任务还在，进度仍是那条聊天的运行状态。完成、取消、重新打开只改标记。
 

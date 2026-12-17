@@ -128,6 +128,10 @@ type ChatSocket = {
   on: (event: "message" | "close", listener: (raw?: unknown) => void) => void;
 };
 
+export function parseHello(raw: unknown) {
+  return hello.parse(JSON.parse(String(raw)));
+}
+
 export function attachChatSocket(socket: ChatSocket) {
   const subscription = subscribe(
     (frame) => {
@@ -138,7 +142,7 @@ export function attachChatSocket(socket: ChatSocket) {
   );
   socket.on("message", (raw) => {
     try {
-      const parsed = hello.parse(JSON.parse(String(raw)));
+      const parsed = parseHello(raw);
       const afterSeq = parsed.afterSeq ?? 0;
       const result = subscription.setChats(parsed.chats, afterSeq);
       if (result.gap) {

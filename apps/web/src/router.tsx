@@ -2,9 +2,16 @@ import { createRootRoute, createRoute, createRouter, Outlet, useNavigate } from 
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { harborApi } from "./lib/api";
-import { WorkspaceScreen } from "./workspace";
+import { LoginScreen, WorkspaceScreen } from "./workspace";
 
-const rootRoute = createRootRoute({ component: () => <Outlet /> });
+function RootLayout() {
+  const me = useQuery({ queryKey: ["me"], queryFn: harborApi.me, retry: false });
+  if (me.isPending) return <main className="grid h-full place-items-center text-sm text-muted-foreground">正在连接 Harbor</main>;
+  if (me.isError || me.data == null) return <LoginScreen />;
+  return <Outlet />;
+}
+
+const rootRoute = createRootRoute({ component: RootLayout });
 
 function IndexPage() {
   const navigate = useNavigate();

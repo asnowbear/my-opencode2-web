@@ -30,6 +30,7 @@ export const env = {
   opencodePort: Number(process.env.OPENCODE_PORT ?? 4096),
   opencodePassword: process.env.OPENCODE_SERVER_PASSWORD ?? "harbor-dev",
   opencodeBin: process.env.OPENCODE_BIN,
+  authSecret: process.env.HARBOR_AUTH_SECRET || "harbor-dev",
 };
 
 export const opencodeBaseUrl = `http://127.0.0.1:${env.opencodePort}`;

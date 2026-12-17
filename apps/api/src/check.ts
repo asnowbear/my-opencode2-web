@@ -20,14 +20,38 @@ runToolTests();
 
 const base = process.env.HARBOR_URL ?? `http://127.0.0.1:${env.harborPort}`;
 
-async function request(path: string, init?: RequestInit) {
+let cookie = "";
+
+function readSetCookie(response: Response) {
+  const lines = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : [];
+  for (const line of lines) {
+    const pair = line.split(";")[0]?.trim() ?? "";
+    if (pair.startsWith("harbor_user=")) return pair;
+  }
+  return "";
+}
+
+async function request(path: string, init?: RequestInit, jar?: string) {
   const response = await fetch(`${base}${path}`, {
     ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+    headers: {
+      ...(init?.body ? { "content-type": "application/json" } : {}),
+      cookie: jar ?? cookie,
+      ...(init?.headers ?? {}),
+    },
   });
   const text = await response.text();
   const body = text ? JSON.parse(text) : null;
-  return { status: response.status, body };
+  const nextCookie = readSetCookie(response);
+  return { status: response.status, body, cookie: nextCookie || (jar ?? cookie) };
+}
+
+function openSocket(jar?: string) {
+  const wsBase = base.replace(/^http/, "ws");
+  const url = `${wsBase}/api/ws`;
+  if (!jar) return new WebSocket(url);
+  const Socket = WebSocket as unknown as new (address: string, options: { headers: { cookie: string } }) => WebSocket;
+  return new Socket(url, { headers: { cookie: jar } });
 }
 
 function assert(condition: unknown, message: string) {
@@ -43,6 +67,27 @@ while (!health.body?.opencode?.healthy && Date.now() < deadline) {
   health.body = again.body;
 }
 assert(health.body?.opencode?.healthy, `opencode not healthy: ${health.body?.opencode?.lastError}`);
+
+const anon = await request("/api/workspaces");
+assert(anon.status === 401, `anonymous workspaces ${anon.status}`);
+const loggedOut = await request("/api/login", {
+  method: "POST",
+  body: JSON.stringify({ email: "dev@harbor.local" }),
+});
+assert(loggedOut.status === 200 && loggedOut.body?.email === "dev@harbor.local" && loggedOut.cookie.startsWith("harbor_user="), `login ${loggedOut.status}`);
+cookie = loggedOut.cookie;
+const signedOut = await request("/api/logout", { method: "POST", body: "{}" });
+assert(signedOut.status === 204, `logout ${signedOut.status}`);
+cookie = "";
+const afterLogout = await request("/api/me");
+assert(afterLogout.status === 401, `me after logout ${afterLogout.status}`);
+const loggedIn = await request("/api/login", {
+  method: "POST",
+  body: JSON.stringify({ email: "dev@harbor.local" }),
+});
+assert(loggedIn.status === 200 && loggedIn.body?.id, `login again ${loggedIn.status}`);
+cookie = loggedIn.cookie;
+const me = loggedIn.body as { id: string; email: string; name: string };
 
 const root = mkdtempSync(join(tmpdir(), "harbor-check-"));
 const workspace = await request("/api/workspaces", {
@@ -70,10 +115,12 @@ assert(second.body.opencodeMessageId === first.body.opencodeMessageId, "replay c
 
 const messages = await request(`/api/chats/${chat.body.id}/messages`);
 const users = (messages.body.data ?? []).filter(
-  (message: { type?: string; metadata?: { harborClientId?: string } }) =>
+  (message: { type?: string; metadata?: { harborClientId?: string; actorId?: string } }) =>
     message.type === "user" && message.metadata?.harborClientId === clientId,
 );
 assert(users.length === 1, `expected 1 user message, got ${users.length}`);
+assert(users[0]?.metadata?.actorId === me.id, "the transcript records who sent the message");
+assert(messages.body.actors?.[me.id]?.name === me.name, `transcript name ${messages.body.actors?.[me.id]?.name}`);
 
 const queuedId = crypto.randomUUID();
 const queued = await request(`/api/chats/${chat.body.id}/prompts`, {
@@ -100,11 +147,41 @@ assert(interrupted.status === 200, `interrupt ${interrupted.status}`);
 const after = await request(`/api/chats/${chat.body.id}`);
 assert(after.body.runState === "idle", `run_state after interrupt is ${after.body.runState}`);
 assert(Array.isArray(after.body.pending), "pending is an array");
-await assertSettings(workspace.body.id);
-await assertTasks(workspace.body.id, chat.body.id);
+await assertSettings(workspace.body.id, me.id);
+await assertPeople(workspace.body.id, chat.body.id, me, clientId);
+await assertTasks(workspace.body.id, chat.body.id, me.id);
 
-const wsBase = base.replace(/^http/, "ws");
-const open = new WebSocket(`${wsBase}/api/ws`);
+const anonWs = openSocket();
+const anonCode = await new Promise<number>((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("anonymous websocket stayed open")), 2000);
+  anonWs.addEventListener("close", (event) => {
+    clearTimeout(timer);
+    resolve(event.code);
+  });
+  anonWs.addEventListener("error", () => {});
+});
+assert(anonCode === 1008, `anonymous websocket closed ${anonCode}`);
+
+const outsiderLogin = await request("/api/login", {
+  method: "POST",
+  body: JSON.stringify({ email: `outsider-${crypto.randomUUID()}@harbor.local`, name: "Outsider" }),
+});
+assert(outsiderLogin.status === 200 && outsiderLogin.cookie.startsWith("harbor_user="), `outsider login ${outsiderLogin.status}`);
+const outsiderHidden = await request(`/api/workspaces/${workspace.body.id}/chats`, undefined, outsiderLogin.cookie);
+assert(outsiderHidden.status === 404, `outsider chats ${outsiderHidden.status}`);
+const outsider = openSocket(outsiderLogin.cookie);
+const outsiderCode = await new Promise<number>((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("outsider socket stayed open")), 2000);
+  outsider.addEventListener("open", () => outsider.send(JSON.stringify({ chats: [chat.body.id] })));
+  outsider.addEventListener("close", (event) => {
+    clearTimeout(timer);
+    resolve(event.code);
+  });
+  outsider.addEventListener("error", () => reject(new Error("outsider websocket failed")));
+});
+assert(outsiderCode === 1008, `outsider hello closed ${outsiderCode}`);
+
+const open = openSocket(cookie);
 await new Promise<void>((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error("websocket open timed out")), 2000);
   open.addEventListener("open", () => {
@@ -128,7 +205,7 @@ assert(gapFrame.type === "gap", "a cursor from another process is a gap");
 assert(typeof gapFrame.seq === "number", "gap carries the bus head");
 open.close();
 
-const invalid = new WebSocket(`${wsBase}/api/ws`);
+const invalid = openSocket(cookie);
 const invalidCode = await new Promise<number>((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error("invalid hello did not close")), 2000);
   invalid.addEventListener("open", () => invalid.send("{"));
@@ -143,12 +220,12 @@ assert(invalidCode === 1008, `invalid hello closed ${invalidCode}`);
 console.log("harbor check passed");
 console.log(JSON.stringify({ workspace: workspace.body.id, chat: chat.body.id, clientId, opencode: health.body.opencode.version }));
 
-async function assertSettings(workspaceId: string) {
+async function assertSettings(workspaceId: string, userId: string) {
   const { and, eq } = await import("drizzle-orm");
   const { db } = await import("./db.js");
-  const { DEV_USER_ID, members, settings } = await import("@harbor/db");
-  const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, DEV_USER_ID));
-  const userWhere = and(eq(settings.scope, "user"), eq(settings.scopeId, DEV_USER_ID), eq(settings.key, "transcript.reasoning"));
+  const { members, settings } = await import("@harbor/db");
+  const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, userId));
+  const userWhere = and(eq(settings.scope, "user"), eq(settings.scopeId, userId), eq(settings.key, "transcript.reasoning"));
   const otherId = "00000000-0000-4000-8000-000000000099";
   const existing = await db.select({ value: settings.value }).from(settings).where(userWhere);
   try {
@@ -254,12 +331,12 @@ async function assertSettings(workspaceId: string) {
     await db.delete(settings).where(userWhere);
     const previous = existing[0]?.value;
     if (previous && typeof previous === "object") {
-      await db.insert(settings).values({ scope: "user", scopeId: DEV_USER_ID, key: "transcript.reasoning", value: previous });
+      await db.insert(settings).values({ scope: "user", scopeId: userId, key: "transcript.reasoning", value: previous });
     }
   }
 }
 
-async function assertTasks(workspaceId: string, chatId: string) {
+async function assertTasks(workspaceId: string, chatId: string, userId: string) {
   const missing = await request(`/api/workspaces/${workspaceId}/tasks`, { method: "POST", body: JSON.stringify({}) });
   assert(missing.status === 400, `task create without chat ${missing.status}`);
   const created = await request(`/api/workspaces/${workspaceId}/tasks`, {
@@ -313,14 +390,156 @@ async function assertTasks(workspaceId: string, chatId: string) {
     body: JSON.stringify({ chatId: crypto.randomUUID() }),
   });
   assert(foreign.status === 404, `missing chat ${foreign.status}`);
-  await assertViewerCannotWrite(workspaceId, chatId, created.body.id);
+  await assertViewerCannotWrite(workspaceId, chatId, created.body.id, userId);
 }
 
-async function assertViewerCannotWrite(workspaceId: string, chatId: string, taskId: string) {
+async function assertPeople(
+  workspaceId: string,
+  chatId: string,
+  owner: { id: string; name: string },
+  originalClientId: string,
+) {
+  const { db } = await import("./db.js");
+  const { eq } = await import("drizzle-orm");
+  const { promptAccepts } = await import("@harbor/db");
+  const original = await db.select().from(promptAccepts).where(eq(promptAccepts.id, originalClientId)).limit(1);
+  assert(original[0]?.actorId === owner.id, `prompt_accepts actor ${original[0]?.actorId}`);
+
+  const guestEmail = `guest-${crypto.randomUUID()}@harbor.local`;
+  const guestLogin = await request("/api/login", {
+    method: "POST",
+    body: JSON.stringify({ email: guestEmail, name: "Guest" }),
+  });
+  assert(guestLogin.status === 200 && guestLogin.body?.id && guestLogin.cookie.startsWith("harbor_user="), `guest login ${guestLogin.status}`);
+  const guest = guestLogin.body as { id: string; email: string; name: string };
+  const guestJar = guestLogin.cookie;
+  const hiddenList = await request("/api/workspaces", undefined, guestJar);
+  assert(
+    hiddenList.status === 200 && !hiddenList.body.some((item: { id?: string }) => item.id === workspaceId),
+    "a person outside the workspace does not see it",
+  );
+  const hidden = await request(`/api/workspaces/${workspaceId}/chats`, undefined, guestJar);
+  assert(hidden.status === 404, `guest chats before invite ${hidden.status}`);
+  const hiddenMembers = await request(`/api/workspaces/${workspaceId}/members`, undefined, guestJar);
+  assert(hiddenMembers.status === 404, `guest members before invite ${hiddenMembers.status}`);
+
+  const badRole = await request(`/api/workspaces/${workspaceId}/members`, {
+    method: "POST",
+    body: JSON.stringify({ email: guestEmail, role: "admin" }),
+  });
+  assert(badRole.status === 400, `bad role ${badRole.status}`);
+  const invite = await request(`/api/workspaces/${workspaceId}/members`, {
+    method: "POST",
+    body: JSON.stringify({ email: guestEmail, role: "editor" }),
+  });
+  assert(invite.status === 200 && invite.body.userId === guest.id && invite.body.role === "editor", `invite ${invite.status} ${JSON.stringify(invite.body)}`);
+  const duplicate = await request(`/api/workspaces/${workspaceId}/members`, {
+    method: "POST",
+    body: JSON.stringify({ email: guestEmail, role: "viewer" }),
+  });
+  assert(duplicate.status === 409, `invite again ${duplicate.status}`);
+  const guestInvite = await request(
+    `/api/workspaces/${workspaceId}/members`,
+    { method: "POST", body: JSON.stringify({ email: `other-${crypto.randomUUID()}@harbor.local`, role: "viewer" }) },
+    guestJar,
+  );
+  assert(guestInvite.status === 403, `editor invite ${guestInvite.status}`);
+  const seen = await request(`/api/workspaces/${workspaceId}/chats`, undefined, guestJar);
+  assert(seen.status === 200, `editor chats ${seen.status}`);
+  const members = await request(`/api/workspaces/${workspaceId}/members`, undefined, guestJar);
+  assert(
+    members.status === 200 &&
+      members.body.some((item: { userId?: string; role?: string }) => item.userId === guest.id && item.role === "editor") &&
+      members.body.some((item: { role?: string }) => item.role === "owner"),
+    `members ${members.status} ${JSON.stringify(members.body)}`,
+  );
+
+  await expectSubscribed(cookie, chatId);
+  await expectSubscribed(guestJar, chatId);
+
+  const guestClientId = crypto.randomUUID();
+  const sent = await request(
+    `/api/chats/${chatId}/prompts`,
+    { method: "POST", body: JSON.stringify({ clientId: guestClientId, text: "Hello from the other person." }) },
+    guestJar,
+  );
+  assert(sent.status === 200 && sent.body.opencodeMessageId, `guest prompt ${sent.status} ${JSON.stringify(sent.body)}`);
+  const replay = await request(
+    `/api/chats/${chatId}/prompts`,
+    { method: "POST", body: JSON.stringify({ clientId: guestClientId, text: "Hello from the other person." }) },
+    guestJar,
+  );
+  assert(replay.status === 200 && replay.body.opencodeMessageId === sent.body.opencodeMessageId, "a second sender still replays the same clientId");
+  const guestRow = await db.select().from(promptAccepts).where(eq(promptAccepts.id, guestClientId)).limit(1);
+  assert(guestRow[0]?.actorId === guest.id, `guest actor ${guestRow[0]?.actorId}`);
+  const transcript = await request(`/api/chats/${chatId}/messages`, undefined, guestJar);
+  const guestMessages = (transcript.body.data ?? []).filter(
+    (message: { metadata?: { harborClientId?: string; actorId?: string } }) => message.metadata?.harborClientId === guestClientId,
+  );
+  const ownerMessage = (transcript.body.data ?? []).find(
+    (message: { metadata?: { harborClientId?: string; actorId?: string } }) => message.metadata?.harborClientId === originalClientId,
+  );
+  assert(guestMessages.length === 1 && guestMessages[0]?.metadata?.actorId === guest.id, "the other person's message names them");
+  assert(ownerMessage?.metadata?.actorId === owner.id, "the first sender is still named");
+  assert(transcript.body.actors?.[guest.id]?.name === "Guest" && transcript.body.actors?.[owner.id]?.name === owner.name, "the transcript lists both names");
+
+  const demoted = await request(`/api/workspaces/${workspaceId}/members/${guest.id}`, {
+    method: "POST",
+    body: JSON.stringify({ role: "viewer" }),
+  });
+  assert(demoted.status === 200 && demoted.body.role === "viewer", `demote ${demoted.status} ${JSON.stringify(demoted.body)}`);
+  const denied = await request(
+    `/api/chats/${chatId}/prompts`,
+    { method: "POST", body: JSON.stringify({ clientId: crypto.randomUUID(), text: "viewers cannot send" }) },
+    guestJar,
+  );
+  assert(denied.status === 403, `viewer prompt ${denied.status}`);
+  const viewerRole = await request(
+    `/api/workspaces/${workspaceId}/members/${owner.id}`,
+    { method: "POST", body: JSON.stringify({ role: "editor" }) },
+    guestJar,
+  );
+  assert(viewerRole.status === 403, `viewer role change ${viewerRole.status}`);
+  const readable = await request(`/api/chats/${chatId}/messages`, undefined, guestJar);
+  assert(readable.status === 200, `viewer can still read ${readable.status}`);
+  const demoteSelf = await request(`/api/workspaces/${workspaceId}/members/${owner.id}`, {
+    method: "POST",
+    body: JSON.stringify({ role: "editor" }),
+  });
+  assert(demoteSelf.status === 409, `last owner demote ${demoteSelf.status}`);
+  const removeSelf = await request(`/api/workspaces/${workspaceId}/members/${owner.id}`, { method: "DELETE" });
+  assert(removeSelf.status === 409, `last owner remove ${removeSelf.status}`);
+  const removed = await request(`/api/workspaces/${workspaceId}/members/${guest.id}`, { method: "DELETE" });
+  assert(removed.status === 204, `remove ${removed.status}`);
+  const gone = await request(`/api/workspaces/${workspaceId}/chats`, undefined, guestJar);
+  assert(gone.status === 404, `removed member ${gone.status}`);
+  const stopped = await request(`/api/chats/${chatId}/interrupt`, { method: "POST", body: "{}" });
+  assert(stopped.status === 200, `interrupt after the other sender ${stopped.status}`);
+  const idle = await request(`/api/chats/${chatId}`);
+  assert(idle.body.runState === "idle", `run_state after the other sender is ${idle.body.runState}`);
+}
+
+async function expectSubscribed(jar: string, chatId: string) {
+  const socket = openSocket(jar);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("member socket open timed out")), 2000);
+    socket.addEventListener("open", () => {
+      clearTimeout(timer);
+      socket.send(JSON.stringify({ chats: [chatId], afterSeq: 0 }));
+      resolve();
+    });
+    socket.addEventListener("error", () => reject(new Error("member socket failed")));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert(socket.readyState === WebSocket.OPEN, "a member stays subscribed to the chat");
+  socket.close();
+}
+
+async function assertViewerCannotWrite(workspaceId: string, chatId: string, taskId: string, userId: string) {
   const { db, sql } = await import("./db.js");
   const { and, eq } = await import("drizzle-orm");
-  const { DEV_USER_ID, members } = await import("@harbor/db");
-  const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, DEV_USER_ID));
+  const { members } = await import("@harbor/db");
+  const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, userId));
   try {
     await db.update(members).set({ role: "viewer" }).where(where);
     const deniedMark = await request(`/api/tasks/${taskId}/mark`, {
