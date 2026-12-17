@@ -5,6 +5,7 @@ import { runBusTests } from "./bus.test.js";
 import { env } from "./env.js";
 import { runPendingTests } from "./pending.test.js";
 import { runLiveTextTests } from "../../web/src/lib/live.test.js";
+import { runSettingsTests } from "./settings.test.js";
 import { runTaskMarkTests } from "./tasks.test.js";
 import { runWaitTests } from "./wait.test.js";
 import { runToolTests } from "../../web/src/lib/tools.test.js";
@@ -13,6 +14,7 @@ runBusTests();
 runPendingTests();
 runLiveTextTests();
 runWaitTests();
+runSettingsTests();
 runTaskMarkTests();
 runToolTests();
 
@@ -98,6 +100,7 @@ assert(interrupted.status === 200, `interrupt ${interrupted.status}`);
 const after = await request(`/api/chats/${chat.body.id}`);
 assert(after.body.runState === "idle", `run_state after interrupt is ${after.body.runState}`);
 assert(Array.isArray(after.body.pending), "pending is an array");
+await assertSettings(workspace.body.id);
 await assertTasks(workspace.body.id, chat.body.id);
 
 const wsBase = base.replace(/^http/, "ws");
@@ -139,6 +142,122 @@ assert(invalidCode === 1008, `invalid hello closed ${invalidCode}`);
 
 console.log("harbor check passed");
 console.log(JSON.stringify({ workspace: workspace.body.id, chat: chat.body.id, clientId, opencode: health.body.opencode.version }));
+
+async function assertSettings(workspaceId: string) {
+  const { and, eq } = await import("drizzle-orm");
+  const { db } = await import("./db.js");
+  const { DEV_USER_ID, members, settings } = await import("@harbor/db");
+  const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, DEV_USER_ID));
+  const userWhere = and(eq(settings.scope, "user"), eq(settings.scopeId, DEV_USER_ID), eq(settings.key, "transcript.reasoning"));
+  const otherId = "00000000-0000-4000-8000-000000000099";
+  const existing = await db.select({ value: settings.value }).from(settings).where(userWhere);
+  try {
+    const initial = await request("/api/settings/user");
+    assert(initial.status === 200 && initial.body.scope === "user", `user settings ${initial.status}`);
+    assert(Object.keys(initial.body.settings).join() === "transcript.reasoning", "user settings only return the catalog key");
+    const saved = await request("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "transcript.reasoning", value: { open: true } }),
+    });
+    assert(saved.status === 200 && saved.body.settings["transcript.reasoning"].open === true, `save reasoning ${saved.status} ${JSON.stringify(saved.body)}`);
+    const again = await request("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "transcript.reasoning", value: { open: true } }),
+    });
+    assert(again.status === 200 && again.body.settings["transcript.reasoning"].open === true, "writing the same setting again stays one value");
+    const rows = await db.select({ key: settings.key }).from(settings).where(userWhere);
+    assert(rows.length === 1, `reasoning is stored once, got ${rows.length}`);
+    const secret = await request("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "provider.apiKey", value: { apiKey: "not-a-real-credential" } }),
+    });
+    assert(secret.status === 400, `provider secret is not a setting ${secret.status}`);
+    const extra = await request("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "transcript.reasoning", value: { open: true, token: "no" } }),
+    });
+    assert(extra.status === 400, `reasoning rejects extra fields ${extra.status}`);
+    const wrongScope = await request("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text: "nope" } }),
+    });
+    assert(wrongScope.status === 400, `workspace key on user settings ${wrongScope.status}`);
+
+    const blank = await request(`/api/workspaces/${workspaceId}/settings`);
+    assert(blank.status === 200 && blank.body.scope === "workspace" && blank.body.settings["header.note"].text === "", `workspace settings ${blank.status} ${JSON.stringify(blank.body)}`);
+    const noted = await request(`/api/workspaces/${workspaceId}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text: "  成员能看见  " } }),
+    });
+    assert(noted.status === 200 && noted.body.settings["header.note"].text === "成员能看见", `save note ${noted.status} ${JSON.stringify(noted.body)}`);
+    const tooLong = await request(`/api/workspaces/${workspaceId}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text: "x".repeat(81) } }),
+    });
+    assert(tooLong.status === 400, `note length ${tooLong.status}`);
+    const stillNoted = await request(`/api/workspaces/${workspaceId}/settings`);
+    assert(stillNoted.body.settings["header.note"].text === "成员能看见", "a rejected note does not replace the saved one");
+    const userKey = await request(`/api/workspaces/${workspaceId}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "transcript.reasoning", value: { open: true } }),
+    });
+    assert(userKey.status === 400, `user key on workspace settings ${userKey.status}`);
+    const absent = await request(`/api/workspaces/${crypto.randomUUID()}/settings`);
+    assert(absent.status === 404, `missing workspace settings ${absent.status}`);
+    const absentWrite = await request(`/api/workspaces/${crypto.randomUUID()}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text: "x" } }),
+    });
+    assert(absentWrite.status === 404, `missing workspace write ${absentWrite.status}`);
+
+    await db.delete(settings).where(userWhere);
+    await db.delete(settings).where(and(eq(settings.scope, "user"), eq(settings.scopeId, otherId)));
+    await db.insert(settings).values({ scope: "user", scopeId: otherId, key: "transcript.reasoning", value: { open: true } });
+    const hiddenUser = await request("/api/settings/user");
+    assert(hiddenUser.status === 200 && hiddenUser.body.settings["transcript.reasoning"].open === false, "another user's setting is not readable");
+    await db.delete(settings).where(and(eq(settings.scope, "workspace"), eq(settings.scopeId, workspaceId), eq(settings.key, "not.in.catalog")));
+    await db.insert(settings).values({ scope: "workspace", scopeId: workspaceId, key: "not.in.catalog", value: { ignored: true } });
+    const hiddenWorkspace = await request(`/api/workspaces/${workspaceId}/settings`);
+    assert(!("not.in.catalog" in hiddenWorkspace.body.settings) && !JSON.stringify(hiddenWorkspace.body).includes("ignored"), "unknown workspace json is not returned");
+
+    await db.update(members).set({ role: "editor" }).where(where);
+    const editorRead = await request(`/api/workspaces/${workspaceId}/settings`);
+    assert(editorRead.status === 200 && editorRead.body.settings["header.note"].text === "成员能看见", `editor reads the note ${editorRead.status}`);
+    assert(Object.keys(editorRead.body.settings).join() === "header.note", "an editor only receives interface settings");
+    const editorWrite = await request(`/api/workspaces/${workspaceId}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text: "改不了" } }),
+    });
+    assert(editorWrite.status === 403, `editor write ${editorWrite.status}`);
+    const editorUser = await request("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "transcript.reasoning", value: { open: true } }),
+    });
+    assert(editorUser.status === 200 && editorUser.body.settings["transcript.reasoning"].open === true, "an editor can write their own user setting");
+    const unchanged = await request(`/api/workspaces/${workspaceId}/settings`);
+    assert(unchanged.body.settings["header.note"].text === "成员能看见", "an editor write does not change the note");
+
+    await db.update(members).set({ role: "viewer" }).where(where);
+    const viewerRead = await request(`/api/workspaces/${workspaceId}/settings`);
+    assert(viewerRead.status === 200 && viewerRead.body.settings["header.note"].text === "成员能看见", `viewer reads the note ${viewerRead.status}`);
+    const viewerWrite = await request(`/api/workspaces/${workspaceId}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text: "也改不了" } }),
+    });
+    assert(viewerWrite.status === 403, `viewer write ${viewerWrite.status}`);
+    const viewerUser = await request("/api/settings/user");
+    assert(viewerUser.status === 200 && !("header.note" in viewerUser.body.settings), "a viewer does not see workspace settings on the user route");
+  } finally {
+    await db.update(members).set({ role: "owner" }).where(where);
+    await db.delete(settings).where(and(eq(settings.scope, "user"), eq(settings.scopeId, otherId)));
+    await db.delete(settings).where(and(eq(settings.scope, "workspace"), eq(settings.scopeId, workspaceId), eq(settings.key, "not.in.catalog")));
+    await db.delete(settings).where(userWhere);
+    const previous = existing[0]?.value;
+    if (previous && typeof previous === "object") {
+      await db.insert(settings).values({ scope: "user", scopeId: DEV_USER_ID, key: "transcript.reasoning", value: previous });
+    }
+  }
+}
 
 async function assertTasks(workspaceId: string, chatId: string) {
   const missing = await request(`/api/workspaces/${workspaceId}/tasks`, { method: "POST", body: JSON.stringify({}) });
