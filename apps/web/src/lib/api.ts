@@ -30,6 +30,25 @@ export type Workspace = {
   role: string;
 };
 
+export type TaskMark = "completed" | "cancelled" | null;
+
+export type Task = {
+  id: string;
+  workspaceId: string;
+  chatId: string;
+  mark: TaskMark;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+  chat: {
+    id: string;
+    title: string | null;
+    runState: RunState;
+    waitKind: WaitKind | null;
+    outcome: string | null;
+  };
+};
+
 export type Chat = {
   id: string;
   workspaceId: string;
@@ -79,6 +98,11 @@ export const harborApi = {
   createWorkspace: (name: string, rootPath: string) =>
     api<Workspace>("/api/workspaces", { method: "POST", body: JSON.stringify({ name, rootPath }) }),
   chats: (workspaceId: string) => api<Chat[]>(`/api/workspaces/${workspaceId}/chats`),
+  tasks: (workspaceId: string) => api<Task[]>(`/api/workspaces/${workspaceId}/tasks`),
+  createTask: (workspaceId: string, chatId: string) =>
+    api<Task>(`/api/workspaces/${workspaceId}/tasks`, { method: "POST", body: JSON.stringify({ chatId }) }),
+  markTask: (taskId: string, mark: "completed" | "cancelled" | "open") =>
+    api<Task>(`/api/tasks/${taskId}/mark`, { method: "POST", body: JSON.stringify({ mark }) }),
   createChat: (workspaceId: string) => api<Chat>(`/api/workspaces/${workspaceId}/chats`, { method: "POST", body: "{}" }),
   chat: (chatId: string) => api<Chat & { pending: PendingPrompt[]; ask: PendingAsk | null }>(`/api/chats/${chatId}`),
   messages: (chatId: string) => api<{ data: TranscriptMessage[] }>(`/api/chats/${chatId}/messages`),
