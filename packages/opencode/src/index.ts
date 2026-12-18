@@ -23,6 +23,10 @@ const eventTypes = [
   "session.agent.selected",
   "session.model.selected",
   "session.renamed",
+  "session.created",
+  "session.archived",
+  "session.unarchived",
+  "session.deleted",
   "permission.asked",
   "permission.replied",
   "form.created",
@@ -49,6 +53,18 @@ export type LiveEvent =
   | { kind: "agent"; sessionID: string; agent: string }
   | { kind: "model"; sessionID: string; providerID: string; id: string }
   | { kind: "renamed"; sessionID: string; title: string }
+  | {
+      kind: "child";
+      sessionID: string;
+      parentID: string;
+      title: string | null;
+      agent: string | null;
+      providerID: string | null;
+      modelID: string | null;
+    }
+  | { kind: "archived"; sessionID: string }
+  | { kind: "unarchived"; sessionID: string }
+  | { kind: "deleted"; sessionID: string }
   | { kind: "wait"; sessionID: string; phase: "asked" | "settled"; waitKind: "permission" | "question" };
 
 export type AskOption = { value: string; label: string; description: string | null };
@@ -193,6 +209,18 @@ export function bindClient(client: OpenCodeClient) {
     },
     getSession(sessionID: string) {
       return client.session.get({ sessionID });
+    },
+    async listChildren(sessionID: string) {
+      const items: Awaited<ReturnType<OpenCodeClient["session"]["list"]>>["data"] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const listed = await client.session.list({ parentID: sessionID, limit: 100, order: "asc", cursor });
+        items.push(...listed.data);
+        const next = listed.cursor.next ?? undefined;
+        if (!next || next === cursor || listed.data.length === 0) break;
+        cursor = next;
+      }
+      return items;
     },
     async latestAssistant(sessionID: string) {
       const page = await client.message.list({ sessionID, order: "desc", limit: 20 });
@@ -389,6 +417,28 @@ export function mapEvent(event: { type: string; data?: Record<string, unknown> }
     }
     case "session.renamed":
       return { kind: "renamed", sessionID, title: String(data.title ?? "") };
+    case "session.created": {
+      const parentID = typeof data.parentID === "string" ? data.parentID : "";
+      if (!sessionID || !parentID) return null;
+      const model = data.model as { id?: string; providerID?: string } | undefined;
+      return {
+        kind: "child",
+        sessionID,
+        parentID,
+        title: typeof data.title === "string" && data.title.trim() ? data.title : null,
+        agent: typeof data.agent === "string" && data.agent ? data.agent : null,
+        providerID: model?.providerID || null,
+        modelID: model?.id || null,
+      };
+    }
+    case "session.archived":
+      return sessionID ? { kind: "archived", sessionID } : null;
+    case "session.unarchived":
+      return sessionID ? { kind: "unarchived", sessionID } : null;
+    case "session.deleted":
+      return sessionID ? { kind: "deleted", sessionID } : null;
+    case "session.forked":
+      return null;
     case "permission.asked":
       return { kind: "wait", sessionID, phase: "asked", waitKind: "permission" };
     case "permission.replied":

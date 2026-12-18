@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { and, eq, inArray } from "drizzle-orm";
 import { chats, type RunState } from "@harbor/db";
 import { bindClient, createClient, resolveOpencodeBin, type LiveEvent } from "@harbor/opencode";
 import { publish } from "./bus.js";
+import { adoptedRun } from "./children.js";
 import { db } from "./db.js";
 import { env, opencodeBaseUrl } from "./env.js";
 import { askedKind, chooseWait } from "./wait.js";
@@ -198,17 +200,33 @@ async function pump(signal: AbortSignal) {
 async function apply(event: LiveEvent) {
   if (event.kind === "server.connected") {
     await db.update(chats).set({ runState: "idle", waitKind: null }).where(eq(chats.runState, "unavailable"));
+    void adoptChildren();
     return;
   }
   if (event.kind === "location.shutdown") {
     await db.update(chats).set({ runState: "unavailable", waitKind: null });
     return;
   }
+  if (event.kind === "child") {
+    await attachChild(event);
+    return;
+  }
   if (!("sessionID" in event) || !event.sessionID) return;
   const rows = await db.select().from(chats).where(eq(chats.opencodeSessionId, event.sessionID)).limit(1);
   const chat = rows[0];
+  if (event.kind === "deleted") {
+    if (chat) await db.delete(chats).where(eq(chats.id, chat.id));
+    return;
+  }
   if (!chat) return;
   const now = new Date();
+  if (event.kind === "archived" || event.kind === "unarchived") {
+    await db
+      .update(chats)
+      .set({ archivedAt: event.kind === "archived" ? now : null, lastEventAt: now })
+      .where(eq(chats.id, chat.id));
+    return;
+  }
 
   if (event.kind === "wait") {
     await applyWait(chat, event, now);
@@ -268,6 +286,89 @@ async function apply(event: LiveEvent) {
               : null;
   if (!type) return;
   publish({ chatId: chat.id, type, payload: event });
+}
+
+async function attachChild(event: Extract<LiveEvent, { kind: "child" }>) {
+  const parents = await db.select().from(chats).where(eq(chats.opencodeSessionId, event.parentID)).limit(1);
+  const parent = parents[0];
+  if (!parent) return;
+  await db
+    .insert(chats)
+    .values({
+      id: randomUUID(),
+      workspaceId: parent.workspaceId,
+      opencodeSessionId: event.sessionID,
+      parentChatId: parent.id,
+      title: event.title,
+      agent: event.agent,
+      modelProvider: event.providerID,
+      modelId: event.modelID,
+      runState: "idle",
+      createdBy: parent.createdBy,
+    })
+    .onConflictDoNothing({ target: chats.opencodeSessionId });
+}
+
+let adopting: Promise<void> | null = null;
+
+function adoptChildren() {
+  if (adopting) return adopting;
+  adopting = walkChildren()
+    .catch(() => undefined)
+    .finally(() => {
+      adopting = null;
+    });
+  return adopting;
+}
+
+async function walkChildren() {
+  const known = new Map((await db.select().from(chats)).map((chat) => [chat.opencodeSessionId, chat]));
+  const queue = [...known.values()];
+  const walked = new Set<string>();
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    if (!parent || walked.has(parent.opencodeSessionId)) continue;
+    walked.add(parent.opencodeSessionId);
+    let children: Awaited<ReturnType<ReturnType<typeof opencode>["listChildren"]>> = [];
+    try {
+      children = await opencode().listChildren(parent.opencodeSessionId);
+    } catch {
+      continue;
+    }
+    for (const child of children) {
+      if (child.parentID !== parent.opencodeSessionId) continue;
+      const existing = known.get(child.id);
+      if (existing) {
+        queue.push(existing);
+        continue;
+      }
+      const waits = await opencode().countWaits(child.id).catch(() => null);
+      const run = adoptedRun(child, waits);
+      const inserted = await db
+        .insert(chats)
+        .values({
+          id: randomUUID(),
+          workspaceId: parent.workspaceId,
+          opencodeSessionId: child.id,
+          parentChatId: parent.id,
+          title: child.title ?? null,
+          agent: child.agent ?? null,
+          modelProvider: child.model?.providerID ?? null,
+          modelId: child.model?.id ?? null,
+          runState: run.runState,
+          waitKind: run.waitKind,
+          outcome: run.outcome,
+          archivedAt: run.archivedAt,
+          createdBy: parent.createdBy,
+        })
+        .onConflictDoNothing({ target: chats.opencodeSessionId })
+        .returning();
+      const row = inserted[0] ?? (await db.select().from(chats).where(eq(chats.opencodeSessionId, child.id)).limit(1))[0];
+      if (!row) continue;
+      known.set(child.id, row);
+      queue.push(row);
+    }
+  }
 }
 
 async function applyWait(chat: typeof chats.$inferSelect, event: Extract<LiveEvent, { kind: "wait" }>, now: Date) {

@@ -53,6 +53,7 @@ export type Chat = {
   id: string;
   workspaceId: string;
   opencodeSessionId: string;
+  parentChatId: string | null;
   title: string | null;
   agent: string | null;
   modelProvider: string | null;

@@ -254,20 +254,7 @@ export function WorkspaceScreen() {
           </Button>
         </div>
         <ScrollArea className="h-full min-h-0">
-          <ul className="flex flex-col gap-1 px-2 pb-4">
-            {chats.data?.map((chat) => (
-              <li key={chat.id}>
-                <Link
-                  to="/w/$workspaceId/c/$chatId"
-                  params={{ workspaceId, chatId: chat.id }}
-                  className={`block rounded-md px-2 py-2 text-sm hover:bg-accent ${chat.id === params.chatId ? "bg-accent" : ""}`}
-                >
-                  <div className="truncate">{chat.title || "新聊天"}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{statusLabel(chat)}</div>
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <ChatTree chats={chats.data ?? []} workspaceId={workspaceId} activeId={params.chatId} />
         </ScrollArea>
         <TaskRail
           workspaceId={workspaceId}
@@ -283,6 +270,7 @@ export function WorkspaceScreen() {
           <Conversation
             key={active.id}
             chat={active}
+            parent={chats.data?.find((item) => item.id === active.parentChatId) ?? null}
             workspaceId={workspaceId}
             texts={texts}
             canWrite={canWrite}
@@ -298,8 +286,61 @@ export function WorkspaceScreen() {
   );
 }
 
+function ChatTree({ chats, workspaceId, activeId }: { chats: Chat[]; workspaceId: string; activeId?: string }) {
+  const ids = new Set(chats.map((chat) => chat.id));
+  const roots = chats.filter((chat) => !chat.parentChatId || !ids.has(chat.parentChatId));
+  return (
+    <ul className="flex flex-col gap-1 px-2 pb-4">
+      {roots.map((chat) => (
+        <ChatBranch key={chat.id} chat={chat} chats={chats} workspaceId={workspaceId} activeId={activeId} depth={0} seen={new Set()} />
+      ))}
+    </ul>
+  );
+}
+
+function ChatBranch({
+  chat,
+  chats,
+  workspaceId,
+  activeId,
+  depth,
+  seen,
+}: {
+  chat: Chat;
+  chats: Chat[];
+  workspaceId: string;
+  activeId?: string;
+  depth: number;
+  seen: Set<string>;
+}) {
+  const trail = new Set(seen);
+  trail.add(chat.id);
+  const children = chats.filter((item) => item.parentChatId === chat.id && !trail.has(item.id));
+  return (
+    <li>
+      <Link
+        to="/w/$workspaceId/c/$chatId"
+        params={{ workspaceId, chatId: chat.id }}
+        className={`block rounded-md py-2 pr-2 text-sm hover:bg-accent ${chat.id === activeId ? "bg-accent" : ""}`}
+        style={{ paddingLeft: 8 + depth * 12 }}
+      >
+        <div className="truncate">{chat.title || "新聊天"}</div>
+        <div className="mt-1 text-xs text-muted-foreground">{depth > 0 ? `子聊天 · ${statusLabel(chat)}` : statusLabel(chat)}</div>
+      </Link>
+      {children.length > 0 ? (
+        <ul className="flex flex-col gap-1">
+          {children.map((child) => (
+            <ChatBranch key={child.id} chat={child} chats={chats} workspaceId={workspaceId} activeId={activeId} depth={depth + 1} seen={trail} />
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
 function Conversation({
   chat,
+  parent,
   workspaceId,
   texts,
   canWrite,
@@ -307,6 +348,7 @@ function Conversation({
   reasoningOpen,
 }: {
   chat: Chat;
+  parent: Chat | null;
   workspaceId: string;
   texts: Record<string, LiveText>;
   canWrite: boolean;
@@ -362,6 +404,17 @@ function Conversation({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+        {parent ? (
+          <Link
+            to="/w/$workspaceId/c/$chatId"
+            params={{ workspaceId, chatId: parent.id }}
+            className="max-w-40 shrink-0 truncate text-xs text-muted-foreground"
+          >
+            子聊天 · {parent.title || "新聊天"}
+          </Link>
+        ) : chat.parentChatId ? (
+          <span className="shrink-0 text-xs text-muted-foreground">子聊天</span>
+        ) : null}
         <select
           className="h-8 rounded-md border border-border bg-background px-2 text-sm disabled:opacity-50"
           value={chat.agent ?? ""}

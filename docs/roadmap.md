@@ -64,9 +64,12 @@ HC-1 已经在 `main` 上。后面的切片沿着 [产品](product.md) 和 [架�
 
 ## HC-7 子聊天
 
-`chats.parent_chat_id` 用来表示 OpenCode 拉起的子 session。父聊天被归档或删除时，子聊天怎么处理要在这一片写清楚，并和 OpenCode 的 session 生命周期对齐。
+已完成。`chats.parent_chat_id` 表示 OpenCode 用 `parentID` 拉起的子 session。不新造会话、消息或运行状态。
 
-在 HC-3 的等待和 HC-6 的发送者都稳定之前，不要做子聊天。子 session 如果在 Harbor 没有对应行，事件会被丢掉；这一片要决定哪些子 session 建行，哪些忽略。
+- `session.created` 带 `parentID`，且父 session 已有聊天行时，插入子聊天。同一 `opencode_session_id` 只建一行。断线期间错过的子 session，在 `server.connected` 时按已有聊天补上。
+- 不建行：没有 `parentID` 的 session、`session.forked`（OpenCode 里分叉的 `parent_id` 为空）、父 session 还没有 Harbor 行的孩子。
+- `session.archived` / `session.unarchived` 只改这一条的 `archived_at`，不改 `run_state`，也不级联子聊天。默认列表不把已归档聊天的子孙提升成根。
+- `session.deleted` 删掉对应聊天行。OpenCode 删除父 session 时会递归删除子 session；`parent_chat_id` 级联删掉子聊天行。Harbor 不主动调用删除。
 
 ## 每片都要守住的验收
 
