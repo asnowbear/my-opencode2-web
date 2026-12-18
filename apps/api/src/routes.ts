@@ -1,15 +1,25 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, ilike, isNull, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { DEV_USER_ID, chats, members, promptAccepts, tasks, workspaces } from "@harbor/db";
+import { DEV_USER_ID, chats, members, promptAccepts, settings, tasks, workspaces } from "@harbor/db";
 import { isConflict, readFailure } from "@harbor/opencode";
 import { attachChatSocket } from "./bus.js";
 import { db, sql } from "./db.js";
 import { pendingQueues } from "./pending.js";
 import { opencode, runtimeStatus } from "./runtime.js";
+import {
+  canReadUserScope,
+  canWriteWorkspace,
+  memberRole,
+  parseSettingWrite,
+  presentSettingValues,
+  visibleKeys,
+  type SettingKey,
+  type SettingScope,
+} from "./settings.js";
 import { isUniqueViolation, taskMark } from "./tasks.js";
 
 const uuid = z.string().uuid();
@@ -99,6 +109,32 @@ export async function registerRoutes(app: FastifyInstance) {
     return listed.data
       .filter((model) => model.enabled)
       .map((model) => ({ id: model.modelID, providerID: model.providerID, name: model.name }));
+  });
+
+  app.get("/api/settings/user", async () => {
+    return readSettings("user", currentUserScope(), "owner");
+  });
+
+  app.put("/api/settings/user", async (request) => {
+    const write = parseSettingWrite("user", request.body);
+    const scopeId = currentUserScope();
+    await upsertSetting("user", scopeId, write.key, write.value);
+    return readSettings("user", scopeId, "owner");
+  });
+
+  app.get("/api/workspaces/:id/settings", async (request) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const member = await requireMember(params.id);
+    return readSettings("workspace", params.id, member.role);
+  });
+
+  app.put("/api/workspaces/:id/settings", async (request, reply) => {
+    const params = z.object({ id: uuid }).parse(request.params);
+    const write = parseSettingWrite("workspace", request.body);
+    const member = await requireMember(params.id);
+    if (!canWriteWorkspace(member.role)) return reply.code(403).send({ error: "forbidden" });
+    await upsertSetting("workspace", params.id, write.key, write.value);
+    return readSettings("workspace", params.id, member.role);
   });
 
   app.get("/api/workspaces/:id/tasks", async (request) => {
@@ -403,6 +439,34 @@ function iso(value: Date | null) {
 
 function notFound(message: string) {
   return Object.assign(new Error(message), { statusCode: 404 });
+}
+
+function currentUserScope() {
+  const scopeId = DEV_USER_ID;
+  if (!canReadUserScope(DEV_USER_ID, scopeId)) throw notFound("setting not found");
+  return scopeId;
+}
+
+async function readSettings(scope: SettingScope, scopeId: string, role: string) {
+  const visible = visibleKeys(scope, memberRole(role));
+  const rows =
+    visible.length === 0
+      ? []
+      : await db
+          .select({ key: settings.key, value: settings.value })
+          .from(settings)
+          .where(and(eq(settings.scope, scope), eq(settings.scopeId, scopeId), inArray(settings.key, visible)));
+  return { scope, settings: presentSettingValues(scope, memberRole(role), rows) };
+}
+
+async function upsertSetting(scope: SettingScope, scopeId: string, key: SettingKey, value: unknown) {
+  await db
+    .insert(settings)
+    .values({ scope, scopeId, key, value })
+    .onConflictDoUpdate({
+      target: [settings.scope, settings.scopeId, settings.key],
+      set: { value },
+    });
 }
 
 async function pendingFor(chat: { id: string; opencodeSessionId: string }) {

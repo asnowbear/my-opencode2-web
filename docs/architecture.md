@@ -29,10 +29,19 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 | `members` | 工作区和用户的关系。主键是 `(workspace_id, user_id)`。角色只有 `owner`、`editor`、`viewer`。 |
 | `chats` | 工作台里的一条聊天。`opencode_session_id` 唯一。列表索引是 `(workspace_id, archived_at, last_event_at desc)`。 |
 | `prompt_accepts` | 一次发送的接受记录。主键是浏览器传来的 `clientId`，另有唯一约束 `(chat_id, id)`。 |
-| `settings` | 按 `scope`（`user` 或 `workspace`）、`scope_id`、`key` 存 jsonb。HC-1 不读写。 |
+| `settings` | 按 `scope`（`user` 或 `workspace`）、`scope_id`、`key` 存 jsonb。只读写下面目录里的 key。 |
 | `tasks` | 人跟踪的一件事。指向一个工作区和一条聊天，`chat_id` 唯一。`completed_at` 与 `cancelled_at` 至多一个有值，表示人标成完成或取消。不保存运行状态，也不保存工具参数。 |
 
 聊天上已经留好、但还没有业务写入的列：`parent_chat_id`、`archived_at`。`run_state` 的 `needs_you` 在 HC-3 写入。旁边的 `wait_kind` 只在这个状态有值，取值 `permission`（等待许可）或 `question`（等待回答），离开 `needs_you` 时清掉。决定的正文不进这张表。
+
+`settings` 只存这些 key。读写都经过这个目录，缺的 key 用缺省值补上，库里不认识的 JSON 不返回。
+
+| key | scope | 形状 | 谁能读 | 谁能改 |
+| --- | --- | --- | --- | --- |
+| `transcript.reasoning` | `user`，`scope_id` 是用户 | `{ "open": boolean }`，缺省 `{ "open": false }` | 只有这个用户 | 只有这个用户 |
+| `header.note` | `workspace`，`scope_id` 是工作区 | `{ "text": string }`，去掉首尾空白后最长 80，缺省 `{ "text": "" }` | 工作区成员。这一项影响界面 | 只有 `owner` |
+
+`editor` 和 `viewer` 读工作区设置时只拿到影响界面的 key。这一片的工作区 key 都影响界面。个人设置不接受用户 id，所以读不到别人的 user scope。模型供应商的密钥不是 key。
 
 删除工作区级联删除成员、聊天和任务，删除聊天级联删除 `prompt_accepts` 和它的任务。OpenCode 那边的 session 不会跟着删。以后做删除，要单独决定 session 是否保留。
 
@@ -94,6 +103,8 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 - `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。
 - `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
 - `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
+- `GET /api/settings/user`、`PUT /api/settings/user`：当前用户的个人设置。`PUT` 正文是 `{ "key": "transcript.reasoning", "value": { "open": true } }`。返回 `{ "scope": "user", "settings": { ... } }`。
+- `GET /api/workspaces/:id/settings`、`PUT /api/workspaces/:id/settings`：工作区设置。不是成员返回 404。`PUT` 正文是 `{ "key": "header.note", "value": { "text": "..." } }`。`editor` 和 `viewer` 返回 403，读的时候只看到影响界面的项。未知 key、写错 scope，或值的形状不对，返回 400。
 - `GET /api/workspaces/:id/tasks`：当前工作区的任务。每项带上它指向的聊天的 `title`、`run_state`、`wait_kind`、`outcome`。未标记的排在前面。没有运行状态字段，也没有工具参数。
 - `POST /api/workspaces/:id/tasks`：`{ chatId }`。聊天必须属于这个工作区。这条聊天已经有任务时返回原来的那条。`viewer` 返回 403。
 - `POST /api/tasks/:id/mark`：`{ mark: "completed" | "cancelled" | "open" }`。只改人的标记，不改聊天的 `run_state`。`open` 把两个时间都清掉。`viewer` 返回 403。
@@ -108,7 +119,9 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 
 ## 页面
 
-`apps/web` 用 TanStack Router 和 TanStack Query。路由是 `/`、`/w/$workspaceId`、`/w/$workspaceId/c/$chatId`。
+`apps/web` 用 TanStack Router 和 TanStack Query。路由是 `/`、`/w/$workspaceId`、`/w/$workspaceId/settings`、`/w/$workspaceId/c/$chatId`。
+
+`/w/$workspaceId/settings` 的中栏是设置。个人项决定思考过程是否默认展开，人仍可以收起或展开。工作区项是名称旁边的一行说明，只有所有者能改。模型一节说明密钥在 OpenCode 配置，页面上没有密钥输入框。
 
 打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
 

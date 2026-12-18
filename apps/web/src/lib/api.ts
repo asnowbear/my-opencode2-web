@@ -92,6 +92,20 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+export type UserSettings = {
+  scope: "user";
+  settings: {
+    "transcript.reasoning": { open: boolean };
+  };
+};
+
+export type WorkspaceSettings = {
+  scope: "workspace";
+  settings: {
+    "header.note": { text: string };
+  };
+};
+
 export const harborApi = {
   health: () => api<{ opencode: { healthy: boolean; version: string | null; lastError: string | null } }>("/api/health"),
   workspaces: () => api<Workspace[]>("/api/workspaces"),
@@ -118,4 +132,16 @@ export const harborApi = {
   setAgent: (chatId: string, agent: string) => api(`/api/chats/${chatId}/agent`, { method: "POST", body: JSON.stringify({ agent }) }),
   setModel: (chatId: string, model: { providerID: string; id: string }) =>
     api(`/api/chats/${chatId}/model`, { method: "POST", body: JSON.stringify(model) }),
+  userSettings: () => api<UserSettings>("/api/settings/user"),
+  workspaceSettings: (workspaceId: string) => api<WorkspaceSettings>(`/api/workspaces/${workspaceId}/settings`),
+  setReasoningOpen: (open: boolean) =>
+    api<UserSettings>("/api/settings/user", {
+      method: "PUT",
+      body: JSON.stringify({ key: "transcript.reasoning", value: { open } }),
+    }),
+  setWorkspaceNote: (workspaceId: string, text: string) =>
+    api<WorkspaceSettings>(`/api/workspaces/${workspaceId}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ key: "header.note", value: { text } }),
+    }),
 };

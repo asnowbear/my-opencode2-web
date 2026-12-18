@@ -23,13 +23,18 @@ const workspaceRoute = createRoute({
   path: "/w/$workspaceId",
   component: WorkspaceScreen,
 });
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/w/$workspaceId/settings",
+  component: WorkspaceScreen,
+});
 const chatRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/w/$workspaceId/c/$chatId",
   component: WorkspaceScreen,
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, workspaceRoute, chatRoute]);
+const routeTree = rootRoute.addChildren([indexRoute, workspaceRoute, settingsRoute, chatRoute]);
 
 export const router = createRouter({ routeTree });
 

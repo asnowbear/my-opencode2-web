@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
@@ -60,6 +60,13 @@ export function WorkspaceScreen() {
     enabled: Boolean(workspaceId),
     refetchInterval: 3000,
   });
+  const userSettings = useQuery({ queryKey: ["settings", "user"], queryFn: harborApi.userSettings });
+  const workspaceSettings = useQuery({
+    queryKey: ["settings", "workspace", workspaceId],
+    queryFn: () => harborApi.workspaceSettings(workspaceId!),
+    enabled: Boolean(workspaceId),
+  });
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
   const restored = useRef<ReturnType<typeof loadLive> | null>(null);
   if (restored.current === null) restored.current = loadLive();
   const lastSeq = useRef(restored.current.seq);
@@ -197,15 +204,28 @@ export function WorkspaceScreen() {
   if (!workspaceId) return <CreateWorkspace />;
 
   const active = chats.data?.find((chat) => chat.id === params.chatId) ?? null;
+  const workspace = workspaces.data.find((item) => item.id === workspaceId);
+  const settingsOpen = pathname === `/w/${workspaceId}/settings`;
+  const note = workspaceSettings.data?.settings["header.note"].text ?? "";
+  const reasoningOpen = userSettings.data?.settings["transcript.reasoning"].open ?? false;
 
   return (
     <div className="grid h-full grid-cols-[260px_minmax(0,1fr)_280px] grid-rows-[48px_minmax(0,1fr)]">
-      <header className="col-span-3 flex items-center justify-between border-b border-border px-4">
-        <div className="flex items-center gap-3">
+      <header className="col-span-3 flex items-center justify-between gap-3 border-b border-border px-4">
+        <div className="flex min-w-0 items-center gap-3">
           <span className="text-sm font-semibold tracking-wide">Harbor</span>
-          <span className="text-xs text-muted-foreground">{workspaces.data.find((item) => item.id === workspaceId)?.name}</span>
+          <span className="truncate text-xs text-muted-foreground">{workspace?.name}</span>
+          {note ? <span className="max-w-xs truncate border-l border-border pl-3 text-xs text-muted-foreground">{note}</span> : null}
+          <Link
+            to="/w/$workspaceId/settings"
+            params={{ workspaceId }}
+            className={`shrink-0 text-xs ${settingsOpen ? "text-foreground" : "text-muted-foreground"}`}
+            aria-current={settingsOpen ? "page" : undefined}
+          >
+            设置
+          </Link>
         </div>
-        <span className="text-xs text-muted-foreground">
+        <span className="shrink-0 text-xs text-muted-foreground">
           {health.data?.opencode.healthy ? `OpenCode ${health.data.opencode.version}` : "OpenCode 未就绪"}
         </span>
       </header>
@@ -239,8 +259,10 @@ export function WorkspaceScreen() {
         />
       </aside>
       <section className="min-w-0">
-        {active ? (
-          <Conversation key={active.id} chat={active} workspaceId={workspaceId} texts={texts} />
+        {settingsOpen ? (
+          <SettingsPage workspaceId={workspaceId} role={workspace?.role ?? "viewer"} />
+        ) : active ? (
+          <Conversation key={active.id} chat={active} workspaceId={workspaceId} texts={texts} reasoningOpen={reasoningOpen} />
         ) : (
           <div className="grid h-full place-items-center text-sm text-muted-foreground">选择一条聊天，或新建一条。</div>
         )}
@@ -250,7 +272,17 @@ export function WorkspaceScreen() {
   );
 }
 
-function Conversation({ chat, workspaceId, texts }: { chat: Chat; workspaceId: string; texts: Record<string, LiveText> }) {
+function Conversation({
+  chat,
+  workspaceId,
+  texts,
+  reasoningOpen,
+}: {
+  chat: Chat;
+  workspaceId: string;
+  texts: Record<string, LiveText>;
+  reasoningOpen: boolean;
+}) {
   const queryClient = useQueryClient();
   const messages = useQuery({ queryKey: ["messages", chat.id], queryFn: () => harborApi.messages(chat.id) });
   const detail = useQuery({ queryKey: ["chat", chat.id], queryFn: () => harborApi.chat(chat.id) });
@@ -336,12 +368,17 @@ function Conversation({ chat, workspaceId, texts }: { chat: Chat; workspaceId: s
       <ScrollArea className="min-h-0 flex-1">
         <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
           {messages.data?.data.map((message) => (
-            <MessageView key={message.id} message={message} live={texts[message.id]?.chatId === chat.id ? texts[message.id] : undefined} />
+            <MessageView
+              key={message.id}
+              message={message}
+              live={texts[message.id]?.chatId === chat.id ? texts[message.id] : undefined}
+              reasoningOpen={reasoningOpen}
+            />
           ))}
           {Object.entries(texts)
             .filter(([id, value]) => value.chatId === chat.id && !messages.data?.data.some((message) => message.id === id))
             .map(([id, value]) => (
-              <AssistantBubble key={id} text={value.text} reasoning={value.reasoning} />
+              <AssistantBubble key={id} text={value.text} reasoning={value.reasoning} reasoningOpen={reasoningOpen} />
             ))}
           {visiblePending.map((item) => (
             <div key={item.clientId} className="ml-auto max-w-[80%] rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">
@@ -394,7 +431,7 @@ function Conversation({ chat, workspaceId, texts }: { chat: Chat; workspaceId: s
   );
 }
 
-function MessageView({ message, live }: { message: TranscriptMessage; live?: LiveText }) {
+function MessageView({ message, live, reasoningOpen }: { message: TranscriptMessage; live?: LiveText; reasoningOpen: boolean }) {
   if (message.type === "user") {
     return <div className="ml-auto max-w-[80%] rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">{message.text}</div>;
   }
@@ -406,7 +443,7 @@ function MessageView({ message, live }: { message: TranscriptMessage; live?: Liv
     const tools = message.content?.filter((part) => part.type === "tool") ?? [];
     return (
       <div className="max-w-[85%] space-y-2">
-        <AssistantBubble text={text} reasoning={reasoning} />
+        <AssistantBubble text={text} reasoning={reasoning} reasoningOpen={reasoningOpen} />
         {tools.map((tool) => (
           <div key={tool.id} className="rounded-md border border-border px-2 py-1 text-xs text-muted-foreground">
             {tool.name} · {tool.state?.status}
@@ -422,13 +459,134 @@ function MessageView({ message, live }: { message: TranscriptMessage; live?: Liv
   return null;
 }
 
-function AssistantBubble({ text, reasoning }: { text: string; reasoning: string }) {
+function AssistantBubble({ text, reasoning, reasoningOpen }: { text: string; reasoning: string; reasoningOpen: boolean }) {
   if (!text && !reasoning) return null;
   return (
     <div className="rounded-2xl bg-muted px-3 py-2 text-sm leading-6">
-      {reasoning ? <details className="mb-2 text-xs text-muted-foreground"><summary>思考</summary><p className="mt-1 whitespace-pre-wrap">{reasoning}</p></details> : null}
+      {reasoning ? <ReasoningBlock text={reasoning} startOpen={reasoningOpen} /> : null}
       <p className="whitespace-pre-wrap">{text}</p>
     </div>
+  );
+}
+
+function ReasoningBlock({ text, startOpen }: { text: string; startOpen: boolean }) {
+  const details = useRef<HTMLDetailsElement>(null);
+  const applied = useRef<boolean | null>(null);
+  useLayoutEffect(() => {
+    if (!details.current || applied.current === startOpen) return;
+    applied.current = startOpen;
+    details.current.open = startOpen;
+  }, [startOpen]);
+  return (
+    <details ref={details} className="mb-2 text-xs text-muted-foreground">
+      <summary>思考</summary>
+      <p className="mt-1 whitespace-pre-wrap">{text}</p>
+    </details>
+  );
+}
+
+function SettingsPage({ workspaceId, role }: { workspaceId: string; role: string }) {
+  const queryClient = useQueryClient();
+  const userSettings = useQuery({ queryKey: ["settings", "user"], queryFn: harborApi.userSettings });
+  const workspaceSettings = useQuery({
+    queryKey: ["settings", "workspace", workspaceId],
+    queryFn: () => harborApi.workspaceSettings(workspaceId),
+  });
+  const canEditWorkspace = role === "owner";
+  const userLoaded = Boolean(userSettings.data);
+  const workspaceLoaded = Boolean(workspaceSettings.data);
+  const reasoningOpen = userSettings.data?.settings["transcript.reasoning"].open ?? false;
+  const savedNote = workspaceSettings.data?.settings["header.note"].text ?? "";
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const note = draft ?? savedNote;
+
+  async function saveReasoning(open: boolean) {
+    setError(null);
+    const previous = userSettings.data;
+    if (previous) {
+      queryClient.setQueryData(["settings", "user"], {
+        ...previous,
+        settings: { ...previous.settings, "transcript.reasoning": { open } },
+      });
+    }
+    try {
+      const next = await harborApi.setReasoningOpen(open);
+      queryClient.setQueryData(["settings", "user"], next);
+    } catch {
+      if (previous) queryClient.setQueryData(["settings", "user"], previous);
+      setError("没有保存成功");
+    }
+  }
+
+  async function saveNote(event: FormEvent) {
+    event.preventDefault();
+    if (!canEditWorkspace) return;
+    setPending(true);
+    setError(null);
+    try {
+      const next = await harborApi.setWorkspaceNote(workspaceId, note);
+      queryClient.setQueryData(["settings", "workspace", workspaceId], next);
+      setDraft(null);
+    } catch {
+      setError("没有保存成功");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <ScrollArea className="h-full">
+      <div className="mx-auto flex max-w-xl flex-col gap-8 px-6 py-8">
+        <h1 className="text-lg font-semibold">设置</h1>
+        <section className="space-y-3">
+          <h2 className="text-sm font-medium">个人</h2>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              name="reasoning-open"
+              disabled={!userLoaded}
+              checked={reasoningOpen}
+              onChange={(event) => void saveReasoning(event.target.checked)}
+            />
+            思考过程默认展开
+          </label>
+          <p className="text-xs text-muted-foreground">只影响你自己的转录。别人读不到这项。</p>
+        </section>
+        <section className="space-y-3">
+          <h2 className="text-sm font-medium">工作区</h2>
+          <form className="space-y-3" onSubmit={(event) => void saveNote(event)}>
+            <label className="block space-y-2 text-sm">
+              <span>名称旁边的说明</span>
+              <input
+                type="text"
+                name="workspace-note"
+                maxLength={80}
+                autoComplete="off"
+                disabled={!canEditWorkspace || !workspaceLoaded}
+                value={note}
+                onChange={(event) => setDraft(event.target.value)}
+                className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm disabled:opacity-60"
+              />
+            </label>
+            <p className="text-xs text-muted-foreground">
+              {canEditWorkspace ? "成员都能看见这一行。只有所有者可以修改。" : "只有所有者可以修改。"}
+            </p>
+            {canEditWorkspace ? (
+              <Button type="submit" disabled={pending || !workspaceLoaded || note === savedNote}>
+                保存
+              </Button>
+            ) : null}
+          </form>
+        </section>
+        <section className="space-y-2">
+          <h2 className="text-sm font-medium">模型</h2>
+          <p className="text-sm text-muted-foreground">模型供应商的密钥在 OpenCode 里配置，不会写入 Harbor。</p>
+        </section>
+        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      </div>
+    </ScrollArea>
   );
 }
 

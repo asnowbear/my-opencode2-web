@@ -46,11 +46,12 @@ HC-1 已经在 `main` 上。后面的切片沿着 [产品](product.md) 和 [架�
 
 ## HC-5 设置
 
-`settings` 的主键是 `(scope, scope_id, key)`，`scope` 只有 `user` 和 `workspace`。这一片补读写接口和设置页。
+已完成。`settings` 的主键仍是 `(scope, scope_id, key)`，`scope` 只有 `user` 和 `workspace`。
 
-- 值是 jsonb。新增 key 时在文档里写明归属 scope 和形状，不要把任意 JSON 散落在调用处。
-- 模型供应商的密钥仍然只放在 OpenCode。设置页可以说明「去 OpenCode 配置」，不能出现把密钥存进 `settings` 的输入框。
-- 工作区设置只有 `owner` 能改。`editor` 和 `viewer` 可以读到影响界面的那些项，读不到别人的 user scope。
+- 读写只经过文档里的 key。值是 jsonb，形状写在架构里，调用处不接受任意 JSON。
+- `transcript.reasoning` 属于 `user`，`{ "open": boolean }`。只有本人能读写。为 true 时思考过程默认展开。
+- `header.note` 属于 `workspace`，`{ "text": string }`。只有 `owner` 能改。`editor` 和 `viewer` 能读，因为它出现在工作区名称旁边。
+- 没有按别人的用户 id 读取 user scope 的接口。模型供应商的密钥不进这张表；设置页只说明去 OpenCode 配置。
 
 ## HC-6 多人
 
