@@ -2,7 +2,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBusTests } from "./bus.test.js";
-import { env } from "./env.js";
+import { createClient } from "@harbor/opencode";
+import { runChildTests } from "./children.test.js";
+import { env, opencodeBaseUrl } from "./env.js";
 import { runPendingTests } from "./pending.test.js";
 import { runLiveTextTests } from "../../web/src/lib/live.test.js";
 import { runSettingsTests } from "./settings.test.js";
@@ -11,6 +13,7 @@ import { runWaitTests } from "./wait.test.js";
 import { runToolTests } from "../../web/src/lib/tools.test.js";
 
 runBusTests();
+runChildTests();
 runPendingTests();
 runLiveTextTests();
 runWaitTests();
@@ -150,6 +153,7 @@ assert(Array.isArray(after.body.pending), "pending is an array");
 await assertSettings(workspace.body.id, me.id);
 await assertPeople(workspace.body.id, chat.body.id, me, clientId);
 await assertTasks(workspace.body.id, chat.body.id, me.id);
+await assertSubchats(workspace.body.id, root, chat.body.opencodeSessionId);
 
 const anonWs = openSocket();
 const anonCode = await new Promise<number>((resolve, reject) => {
@@ -219,6 +223,99 @@ assert(invalidCode === 1008, `invalid hello closed ${invalidCode}`);
 
 console.log("harbor check passed");
 console.log(JSON.stringify({ workspace: workspace.body.id, chat: chat.body.id, clientId, opencode: health.body.opencode.version }));
+
+type ChatListRow = {
+  id: string;
+  opencodeSessionId: string;
+  parentChatId: string | null;
+  title: string | null;
+  archivedAt: string | null;
+  runState: string;
+};
+
+async function listChats(workspaceId: string, archived = false) {
+  const listed = await request(`/api/workspaces/${workspaceId}/chats${archived ? "?archived=true" : ""}`);
+  assert(listed.status === 200 && Array.isArray(listed.body), `list chats ${listed.status}`);
+  return listed.body as ChatListRow[];
+}
+
+async function waitForChats(workspaceId: string, ready: (rows: ChatListRow[]) => boolean, archived = false) {
+  const deadline = Date.now() + 10_000;
+  let last: ChatListRow[] = [];
+  while (Date.now() < deadline) {
+    last = await listChats(workspaceId, archived);
+    if (ready(last)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`sub-chats did not settle: ${JSON.stringify(last)}`);
+}
+
+async function assertSubchats(workspaceId: string, directory: string, liveSessionId: string) {
+  const oc = createClient(opencodeBaseUrl, env.opencodePassword);
+  const stray = await oc.session.create({ location: { directory }, title: "不要建行" });
+  let forkId: string | null = null;
+  let parentSessionId: string | null = null;
+  try {
+    const fork = await oc.session.fork({ sessionID: liveSessionId });
+    forkId = fork.id;
+    assert(!fork.parentID, "a fork is a new root session, not a child");
+    const parent = await request(`/api/workspaces/${workspaceId}/chats`, { method: "POST", body: "{}" });
+    assert(parent.status === 200 && parent.body.opencodeSessionId && parent.body.parentChatId == null, `parent chat ${parent.status} ${JSON.stringify(parent.body)}`);
+    parentSessionId = parent.body.opencodeSessionId as string;
+    const childSession = await oc.session.create({ parentID: parentSessionId, title: "查目录" });
+    assert(childSession.parentID === parentSessionId, "OpenCode records the parent on the child session");
+    const grandchild = await oc.session.create({ parentID: childSession.id, title: "再下一层" });
+    const family = await waitForChats(
+      workspaceId,
+      (rows) => {
+        const child = rows.find((row) => row.opencodeSessionId === childSession.id);
+        const nested = rows.find((row) => row.opencodeSessionId === grandchild.id);
+        return Boolean(child && nested && child.parentChatId === parent.body.id && nested.parentChatId === child.id && child.title === "查目录");
+      },
+    );
+    assert(!family.some((row) => row.opencodeSessionId === stray.id), "a root session Harbor did not create is ignored");
+    assert(!family.some((row) => row.opencodeSessionId === fork.id), "a fork is not a sub-chat");
+    const child = family.find((row) => row.opencodeSessionId === childSession.id);
+    assert(child?.runState === "idle" && child.archivedAt == null, `child row ${JSON.stringify(child)}`);
+    const opened = await request(`/api/chats/${child?.id}/messages`);
+    assert(opened.status === 200 && Array.isArray(opened.body.data), `child transcript ${opened.status}`);
+    const replay = await oc.session.create({ id: childSession.id, parentID: parentSessionId, title: "查目录" });
+    assert(replay.id === childSession.id, "recreating a child session returns the same session");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const copies = (await listChats(workspaceId)).filter((row) => row.opencodeSessionId === childSession.id);
+    assert(copies.length === 1, `one harbor row per child session, got ${copies.length}`);
+
+    await oc.session.update({ sessionID: parentSessionId, archived: true });
+    await waitForChats(
+      workspaceId,
+      (rows) => !rows.some((row) => [parentSessionId, childSession.id, grandchild.id].includes(row.opencodeSessionId)),
+    );
+    const archived = await listChats(workspaceId, true);
+    const archivedParent = archived.find((row) => row.id === parent.body.id);
+    const archivedChild = archived.find((row) => row.opencodeSessionId === childSession.id);
+    const archivedGrand = archived.find((row) => row.opencodeSessionId === grandchild.id);
+    assert(Boolean(archivedParent?.archivedAt), "archiving the parent writes archived_at");
+    assert(archivedChild?.archivedAt == null && archivedChild?.parentChatId === parent.body.id, "a child stays unarchived under the parent");
+    assert(archivedGrand?.archivedAt == null && archivedGrand?.parentChatId === child?.id, "a grandchild stays nested and unarchived");
+
+    await oc.session.update({ sessionID: parentSessionId, archived: false });
+    await waitForChats(workspaceId, (rows) => rows.some((row) => row.opencodeSessionId === grandchild.id && row.parentChatId === child?.id));
+
+    await oc.session.remove({ sessionID: parentSessionId });
+    parentSessionId = null;
+    await waitForChats(
+      workspaceId,
+      (rows) => !rows.some((row) => [parent.body.id, child?.id, archivedGrand?.id].includes(row.id)),
+      true,
+    );
+    const gone = await request(`/api/chats/${child?.id}`);
+    assert(gone.status === 404, `deleted child is gone ${gone.status}`);
+  } finally {
+    if (parentSessionId) await oc.session.remove({ sessionID: parentSessionId }).catch(() => undefined);
+    if (forkId) await oc.session.remove({ sessionID: forkId }).catch(() => undefined);
+    await oc.session.remove({ sessionID: stray.id }).catch(() => undefined);
+  }
+}
 
 async function assertSettings(workspaceId: string, userId: string) {
   const { and, eq } = await import("drizzle-orm");

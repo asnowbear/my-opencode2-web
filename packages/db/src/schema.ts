@@ -1,4 +1,4 @@
-import { jsonb, pgTable, primaryKey, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { type AnyPgColumn, jsonb, pgTable, primaryKey, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
 export const DEV_USER_ID = "00000000-0000-4000-8000-000000000001";
 
@@ -45,7 +45,7 @@ export const chats = pgTable("chats", {
     .notNull()
     .references(() => workspaces.id, { onDelete: "cascade" }),
   opencodeSessionId: text("opencode_session_id").notNull().unique(),
-  parentChatId: uuid("parent_chat_id"),
+  parentChatId: uuid("parent_chat_id").references((): AnyPgColumn => chats.id, { onDelete: "cascade" }),
   title: text("title"),
   agent: text("agent"),
   modelProvider: text("model_provider"),

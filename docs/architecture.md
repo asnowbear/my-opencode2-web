@@ -32,7 +32,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 | `settings` | 按 `scope`（`user` 或 `workspace`）、`scope_id`、`key` 存 jsonb。只读写下面目录里的 key。 |
 | `tasks` | 人跟踪的一件事。指向一个工作区和一条聊天，`chat_id` 唯一。`completed_at` 与 `cancelled_at` 至多一个有值，表示人标成完成或取消。不保存运行状态，也不保存工具参数。 |
 
-聊天上已经留好、但还没有业务写入的列：`parent_chat_id`、`archived_at`。`run_state` 的 `needs_you` 在 HC-3 写入。旁边的 `wait_kind` 只在这个状态有值，取值 `permission`（等待许可）或 `question`（等待回答），离开 `needs_you` 时清掉。决定的正文不进这张表。
+`parent_chat_id` 指向 OpenCode 用 `parentID` 拉起的父聊天，删除父行时级联删掉子聊天。`archived_at` 只在这条 session 自己被归档时写入，离开归档时清掉，不级联。`run_state` 的 `needs_you` 在 HC-3 写入。旁边的 `wait_kind` 只在这个状态有值，取值 `permission`（等待许可）或 `question`（等待回答），离开 `needs_you` 时清掉。决定的正文不进这张表。
 
 `settings` 只存这些 key。读写都经过这个目录，缺的 key 用缺省值补上，库里不认识的 JSON 不返回。
 
@@ -43,7 +43,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 
 `editor` 和 `viewer` 读工作区设置时只拿到影响界面的 key。这一片的工作区 key 都影响界面。个人设置不接受用户 id，所以读不到别人的 user scope。模型供应商的密钥不是 key。
 
-删除工作区级联删除成员、聊天和任务，删除聊天级联删除 `prompt_accepts` 和它的任务。OpenCode 那边的 session 不会跟着删。以后做删除，要单独决定 session 是否保留。
+删除工作区级联删除成员、聊天和任务，删除聊天级联删除 `prompt_accepts`、它的任务，以及 `parent_chat_id` 指向它的子聊天。OpenCode 那边的 session 不会跟着 Harbor 的行一起删。OpenCode 自己发出 `session.deleted` 时，Harbor 删掉对应行；删父 session 时 OpenCode 会递归删子 session。以后如果从 Harbor 发起删除，要单独决定 session 是否保留。
 
 ## 发送只生效一次
 
@@ -68,7 +68,7 @@ API 监听 `8787`，页面开发服务器在 `5173`。OpenCode 由 API 拉起，
 
 ## 事件
 
-OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`apps/api/src/runtime.ts` 的 `apply` 落库或转发。没有对应聊天行的 session 直接丢掉，Harbor 不给 OpenCode 里凭空出现的 session 建聊天。
+OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`apps/api/src/runtime.ts` 的 `apply` 落库或转发。没有对应聊天行的 session 直接丢掉。Harbor 只在一种情况下补行：`session.created` 带了 `parentID`，并且这个父 session 已经是一条聊天。没有 `parentID` 的 session、`session.forked`，以及父 session 还没有聊天行的孩子，都不建行。`server.connected` 把 `unavailable` 收回 `idle` 之后，按已有聊天向 OpenCode 列出直接子 session，把还没有行的补上，并沿子聊天继续往下。补上的行用当时的归档时间、忙闲和还悬着的许可或提问写入已有的列。
 
 | OpenCode 事件 | Harbor |
 | --- | --- |
@@ -82,6 +82,12 @@ OpenCode 的 SSE 在 `packages/opencode/src/index.ts` 映射成内部事件，`a
 | `session.shell.started` / `shell.ended` | 转发 |
 | `session.agent.selected` / `session.model.selected` | 写聊天行 |
 | `session.renamed` | 写标题 |
+| `session.created`，且 `parentID` 已是一条聊天 | 插入子聊天，`parent_chat_id` 指向父行。同一 `opencode_session_id` 已有行则不动。不复制 metadata |
+| `session.created`，没有 `parentID`，或父 session 没有聊天行 | 丢掉 |
+| `session.forked` | 丢掉。分叉不是子聊天 |
+| `session.archived` | 写这一行的 `archived_at`。不改 `run_state`，不级联子聊天 |
+| `session.unarchived` | 清掉这一行的 `archived_at` |
+| `session.deleted` | 删掉这一行。子聊天行由 `parent_chat_id` 级联删掉。随后的子 session `session.deleted` 找不到行就结束 |
 | `permission.asked` | `needs_you`，`wait_kind=permission`。事件里的许可内容不落库 |
 | `permission.replied` | 再看 OpenCode 里还悬着的许可和提问。都没有，且当前是 `needs_you`，回到 `running` 并清掉 `wait_kind`。已经结束的一轮不被这帧改回 `running` |
 | `form.created`，且 `metadata.kind` 为 `question` | `needs_you`，`wait_kind=question`。若已经在等许可，类别仍是 `permission`。表单正文不落库 |
@@ -104,7 +110,7 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 - `POST /api/logout`：清掉登录 cookie，204。退出之后浏览器不再带这个 cookie；Harbor 没有一份可以吊销的会话名单。
 - `GET /api/me`：当前用户。未登录 401。
 - `POST /api/workspaces`、`GET /api/workspaces`：创建和列出当前用户的工作区。创建者成为 `owner`。
-- `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，`archived=true` 才包含，`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉。
+- `POST /api/workspaces/:id/chats`、`GET /api/workspaces/:id/chats`：创建 session 并插入聊天；列表默认不含已归档，也不包含已归档聊天的子孙。`archived=true` 才把这些行包含进来，嵌套关系仍是 `parent_chat_id`。`q` 按标题做不区分大小写的包含匹配，通配符 `%` 和 `_` 会先去掉；命中子聊天时，它的祖先留在结果里。
 - `GET /api/workspaces/:id/agents`、`GET /api/workspaces/:id/models`：给下拉框的目录。
 - `GET /api/settings/user`、`PUT /api/settings/user`：当前登录用户的个人设置。`PUT` 正文是 `{ "key": "transcript.reasoning", "value": { "open": true } }`。返回 `{ "scope": "user", "settings": { ... } }`。
 - `GET /api/workspaces/:id/settings`、`PUT /api/workspaces/:id/settings`：工作区设置。不是成员返回 404。`PUT` 正文是 `{ "key": "header.note", "value": { "text": "..." } }`。`editor` 和 `viewer` 返回 403，读的时候只看到影响界面的项。未知 key、写错 scope，或值的形状不对，返回 400。
@@ -132,7 +138,7 @@ WebSocket `GET /api/ws` 的第一条客户端消息是 `{ chats: [chatId], after
 
 打开页面要先登录。打开一条聊天时拉消息列表，并让 WebSocket 订阅当前工作区的聊天。用户消息标出发送者的名字。页面记住最后一帧的 `seq`。连接断开后用同一个 `afterSeq` 重连；能补上的文本增量接在已经收到的正文后面，和消息列表里的正文按更完整的那份显示。收到 `gap` 就清掉这份增量并重新拉消息列表。用户气泡在请求返回前就画出来；失败时标「发送失败」，下次重试沿用原来的 `clientId`。还没进列表的 queue 从 `GET /api/chats/:id` 的 `pending` 画出来。
 
-左栏下半是任务。跟踪当前聊天会记下工作区和聊天；换一条聊天或回到工作区首页，任务还在，进度仍是那条聊天的运行状态。完成、取消、重新打开只改标记。
+左栏把 `parent_chat_id` 非空的聊天嵌在父聊天下面，并标成子聊天。打开子聊天时，页头链回父聊天。下半是任务。跟踪当前聊天会记下工作区和聊天；换一条聊天或回到工作区首页，任务还在，进度仍是那条聊天的运行状态。完成、取消、重新打开只改标记。
 
 右栏的实时工具来自这一次连接里收到的 `tool` 帧，包括补放还留在内存里的帧。刷新后，或序号接不上而重新拉到消息列表时，这一轮已经落在消息里的工具从 tool part 读取名字和状态，接上还在流动的帧。不读取、也不保存工具参数。更早一轮的工具留在转录里，不进右栏。
 

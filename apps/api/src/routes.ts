@@ -1,12 +1,13 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, ilike, inArray, isNull, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, type SQL } from "drizzle-orm";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { chats, members, promptAccepts, settings, tasks, users, workspaces } from "@harbor/db";
 import { isConflict, readFailure } from "@harbor/opencode";
 import { clearUserCookie, findOrCreateUser, requireUser, userCookie, userIdFromCookie } from "./auth.js";
+import { listedChats } from "./children.js";
 import { attachChatSocket, parseHello } from "./bus.js";
 import { db, sql } from "./db.js";
 import { pendingQueues } from "./pending.js";
@@ -129,8 +130,8 @@ export async function registerRoutes(app: FastifyInstance) {
       .parse(request.query);
     const filters = [eq(chats.workspaceId, params.id)];
     if (query.archived !== "true") filters.push(isNull(chats.archivedAt));
-    if (query.q) filters.push(ilike(chats.title, `%${query.q.replace(/[%_]/g, "")}%`));
-    return db.select().from(chats).where(and(...filters)).orderBy(desc(chats.lastEventAt));
+    const rows = await db.select().from(chats).where(and(...filters)).orderBy(desc(chats.lastEventAt));
+    return listedChats(rows, query.archived === "true", query.q);
   });
 
   app.get("/api/workspaces/:id/agents", async (request) => {
