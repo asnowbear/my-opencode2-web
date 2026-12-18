@@ -55,12 +55,12 @@ HC-1 已经在 `main` 上。后面的切片沿着 [产品](product.md) 和 [架�
 
 ## HC-6 多人
 
-成员和角色已经在表里，写接口已经拒绝 `viewer`。这一片把「当前用户是谁」从 `DEV_USER_ID` 换成登录后的用户。
+已完成。当前用户来自登录，不再写死 `DEV_USER_ID`。
 
-- `requireMember` 继续用 404 隐藏不属于你的工作区，`viewer` 的写操作继续 403。
-- `prompt_accepts.actor_id` 记真正的发送者。转录里要能看出是谁发的；正文仍在 OpenCode 的 metadata（已经写了 `actorId`）。
-- 同一个工作区的两个人订阅同一条聊天时，沿用现有 WebSocket。总线是进程内的，多人在同一 API 进程里就够用。先不要为了协同拆成多个 OpenCode 进程。
-- 邀请和角色变更只改 `members`。不要另做一张权限表。
+- 登录按邮箱认出 `users` 里的人，没有就建一行。不另做会话表，也不存口令。
+- `requireMember` 仍用 404 隐藏不属于你的工作区，`viewer` 的写操作仍是 403。邀请、改角色和移出只改 `members`，只有 `owner` 能改，且至少留下一个 `owner`。
+- `prompt_accepts.actor_id` 记这次发送的登录用户。转录用这个人和 OpenCode metadata 里的 `actorId` 标出发送者，正文不进 Harbor。
+- 同一个工作区的两个人订阅同一条聊天时，沿用现有 WebSocket 和进程内总线。没有为了协同再拆一个 OpenCode 进程。
 
 ## HC-7 子聊天
 

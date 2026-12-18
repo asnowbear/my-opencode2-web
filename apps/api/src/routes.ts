@@ -2,16 +2,16 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, ilike, inArray, isNull, type SQL } from "drizzle-orm";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { DEV_USER_ID, chats, members, promptAccepts, settings, tasks, workspaces } from "@harbor/db";
+import { chats, members, promptAccepts, settings, tasks, users, workspaces } from "@harbor/db";
 import { isConflict, readFailure } from "@harbor/opencode";
-import { attachChatSocket } from "./bus.js";
+import { clearUserCookie, findOrCreateUser, requireUser, userCookie, userIdFromCookie } from "./auth.js";
+import { attachChatSocket, parseHello } from "./bus.js";
 import { db, sql } from "./db.js";
 import { pendingQueues } from "./pending.js";
 import { opencode, runtimeStatus } from "./runtime.js";
 import {
-  canReadUserScope,
   canWriteWorkspace,
   memberRole,
   parseSettingWrite,
@@ -23,24 +23,62 @@ import {
 import { isUniqueViolation, taskMark } from "./tasks.js";
 
 const uuid = z.string().uuid();
+const role = z.enum(["owner", "editor", "viewer"]);
+const email = z
+  .string()
+  .trim()
+  .email()
+  .max(200)
+  .transform((value) => value.toLowerCase());
+
+type SignedIn = { id: string; email: string; name: string };
+const signedIn = new WeakMap<FastifyRequest, SignedIn>();
+
+type ListedMessage = {
+  type?: string;
+  metadata?: { harborClientId?: string; actorId?: string };
+};
 
 export async function registerRoutes(app: FastifyInstance) {
+  app.addHook("preHandler", async (request) => {
+    const path = request.url.split("?")[0] ?? "";
+    if (path === "/api/health" || path === "/api/login" || path === "/api/logout" || path === "/api/ws") return;
+    const user = await requireUser(request.headers.cookie);
+    signedIn.set(request, { id: user.id, email: user.email, name: user.name });
+  });
+
   app.get("/api/health", async () => ({ ok: true, opencode: runtimeStatus() }));
 
+  app.post("/api/login", async (request, reply) => {
+    const body = z.object({ email, name: z.string().trim().min(1).max(80).optional() }).parse(request.body);
+    const user = await findOrCreateUser(body.email, body.name);
+    reply.header("set-cookie", userCookie(user.id));
+    return { id: user.id, email: user.email, name: user.name };
+  });
+
+  app.post("/api/logout", async (_request, reply) => {
+    reply.header("set-cookie", clearUserCookie());
+    return reply.code(204).send();
+  });
+
+  app.get("/api/me", async (request) => actor(request));
+
   app.post("/api/workspaces", async (request, reply) => {
+    const user = actor(request);
     const body = z.object({ name: z.string().trim().min(1).max(80), rootPath: z.string().min(1) }).parse(request.body);
     const rootPath = resolveRoot(body.rootPath);
     const id = randomUUID();
     const slug = await uniqueSlug(body.name);
     const inserted = await db
       .insert(workspaces)
-      .values({ id, name: body.name, slug, rootPath, createdBy: DEV_USER_ID })
+      .values({ id, name: body.name, slug, rootPath, createdBy: user.id })
       .returning();
-    await db.insert(members).values({ workspaceId: id, userId: DEV_USER_ID, role: "owner" });
+    await db.insert(members).values({ workspaceId: id, userId: user.id, role: "owner" });
     return reply.code(200).send(inserted[0]);
   });
 
-  app.get("/api/workspaces", async () => {
+  app.get("/api/workspaces", async (request) => {
+    const user = actor(request);
     return db
       .select({
         id: workspaces.id,
@@ -51,13 +89,14 @@ export async function registerRoutes(app: FastifyInstance) {
         role: members.role,
       })
       .from(workspaces)
-      .innerJoin(members, and(eq(members.workspaceId, workspaces.id), eq(members.userId, DEV_USER_ID)))
+      .innerJoin(members, and(eq(members.workspaceId, workspaces.id), eq(members.userId, user.id)))
       .orderBy(desc(workspaces.createdAt));
   });
 
   app.post("/api/workspaces/:id/chats", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    const workspace = await requireWorkspace(params.id);
+    const workspace = await requireWorkspace(params.id, user.id);
     if (!runtimeStatus().healthy) return reply.code(502).send({ error: "opencode", tag: "unavailable" });
     const session = await opencode().createSession({ directory: workspace.rootPath });
     if (!workspace.opencodeProjectId) {
@@ -75,15 +114,16 @@ export async function registerRoutes(app: FastifyInstance) {
         modelProvider: session.model?.providerID ?? null,
         modelId: session.model?.id ?? null,
         runState: "idle",
-        createdBy: DEV_USER_ID,
+        createdBy: user.id,
       })
       .returning();
     return inserted[0];
   });
 
   app.get("/api/workspaces/:id/chats", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    await requireWorkspace(params.id);
+    await requireWorkspace(params.id, user.id);
     const query = z
       .object({ archived: z.enum(["true", "false"]).optional(), q: z.string().optional() })
       .parse(request.query);
@@ -94,8 +134,9 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.get("/api/workspaces/:id/agents", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    const workspace = await requireWorkspace(params.id);
+    const workspace = await requireWorkspace(params.id, user.id);
     const listed = await opencode().listAgents(workspace.rootPath);
     return listed.data
       .filter((agent) => !agent.hidden && (agent.mode === "primary" || agent.mode === "all"))
@@ -103,43 +144,107 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.get("/api/workspaces/:id/models", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    const workspace = await requireWorkspace(params.id);
+    const workspace = await requireWorkspace(params.id, user.id);
     const listed = await opencode().listModels(workspace.rootPath);
     return listed.data
       .filter((model) => model.enabled)
       .map((model) => ({ id: model.modelID, providerID: model.providerID, name: model.name }));
   });
 
-  app.get("/api/settings/user", async () => {
-    return readSettings("user", currentUserScope(), "owner");
+  app.get("/api/settings/user", async (request) => {
+    const user = actor(request);
+    return readSettings("user", user.id, "owner");
   });
 
   app.put("/api/settings/user", async (request) => {
+    const user = actor(request);
     const write = parseSettingWrite("user", request.body);
-    const scopeId = currentUserScope();
-    await upsertSetting("user", scopeId, write.key, write.value);
-    return readSettings("user", scopeId, "owner");
+    await upsertSetting("user", user.id, write.key, write.value);
+    return readSettings("user", user.id, "owner");
   });
 
   app.get("/api/workspaces/:id/settings", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    const member = await requireMember(params.id);
+    const member = await requireMember(params.id, user.id);
     return readSettings("workspace", params.id, member.role);
   });
 
   app.put("/api/workspaces/:id/settings", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const write = parseSettingWrite("workspace", request.body);
-    const member = await requireMember(params.id);
+    const member = await requireMember(params.id, user.id);
     if (!canWriteWorkspace(member.role)) return reply.code(403).send({ error: "forbidden" });
     await upsertSetting("workspace", params.id, write.key, write.value);
     return readSettings("workspace", params.id, member.role);
   });
 
-  app.get("/api/workspaces/:id/tasks", async (request) => {
+  app.get("/api/workspaces/:id/members", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    await requireWorkspace(params.id);
+    await requireMember(params.id, user.id);
+    return listMembers(params.id);
+  });
+
+  app.post("/api/workspaces/:id/members", async (request, reply) => {
+    const user = actor(request);
+    const params = z.object({ id: uuid }).parse(request.params);
+    const body = z.object({ email, role }).parse(request.body);
+    const member = await requireMember(params.id, user.id);
+    if (member.role !== "owner") return reply.code(403).send({ error: "forbidden" });
+    const person = await findOrCreateUser(body.email);
+    const existing = await db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, params.id), eq(members.userId, person.id)))
+      .limit(1);
+    if (existing[0]) return reply.code(409).send({ error: "already_member" });
+    try {
+      await db.insert(members).values({ workspaceId: params.id, userId: person.id, role: body.role });
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      return reply.code(409).send({ error: "already_member" });
+    }
+    return { userId: person.id, email: person.email, name: person.name, role: body.role };
+  });
+
+  app.post("/api/workspaces/:id/members/:userId", async (request, reply) => {
+    const user = actor(request);
+    const params = z.object({ id: uuid, userId: uuid }).parse(request.params);
+    const body = z.object({ role }).parse(request.body);
+    const member = await requireMember(params.id, user.id);
+    if (member.role !== "owner") return reply.code(403).send({ error: "forbidden" });
+    const target = await memberRow(params.id, params.userId);
+    if (!target) return reply.code(404).send({ error: "member not found" });
+    if (target.role === "owner" && body.role !== "owner" && (await ownerCount(params.id)) <= 1) {
+      return reply.code(409).send({ error: "last_owner" });
+    }
+    await db
+      .update(members)
+      .set({ role: body.role })
+      .where(and(eq(members.workspaceId, params.id), eq(members.userId, params.userId)));
+    return { ...target, role: body.role };
+  });
+
+  app.delete("/api/workspaces/:id/members/:userId", async (request, reply) => {
+    const user = actor(request);
+    const params = z.object({ id: uuid, userId: uuid }).parse(request.params);
+    const member = await requireMember(params.id, user.id);
+    if (member.role !== "owner") return reply.code(403).send({ error: "forbidden" });
+    const target = await memberRow(params.id, params.userId);
+    if (!target) return reply.code(404).send({ error: "member not found" });
+    if (target.role === "owner" && (await ownerCount(params.id)) <= 1) return reply.code(409).send({ error: "last_owner" });
+    await db.delete(members).where(and(eq(members.workspaceId, params.id), eq(members.userId, params.userId)));
+    return reply.code(204).send();
+  });
+
+  app.get("/api/workspaces/:id/tasks", async (request) => {
+    const user = actor(request);
+    const params = z.object({ id: uuid }).parse(request.params);
+    await requireWorkspace(params.id, user.id);
     const rows = await taskRows(eq(tasks.workspaceId, params.id));
     return rows.map(presentTask).sort((a, b) => {
       const rank = (mark: string | null) => (mark === "completed" ? 1 : mark === "cancelled" ? 2 : 0);
@@ -151,12 +256,13 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/workspaces/:id/tasks", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const body = z.object({ chatId: uuid }).parse(request.body);
-    await requireWorkspace(params.id);
-    const chat = await requireChat(body.chatId);
+    await requireWorkspace(params.id, user.id);
+    const chat = await requireChat(body.chatId, user.id);
     if (chat.workspaceId !== params.id) throw notFound("chat not found");
-    const member = await requireMember(params.id);
+    const member = await requireMember(params.id, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     const existing = await taskRows(eq(tasks.chatId, chat.id));
     if (existing[0]) return presentTask(existing[0]);
@@ -165,7 +271,7 @@ export async function registerRoutes(app: FastifyInstance) {
         id: randomUUID(),
         workspaceId: chat.workspaceId,
         chatId: chat.id,
-        createdBy: DEV_USER_ID,
+        createdBy: user.id,
       });
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
@@ -177,12 +283,13 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/tasks/:id/mark", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const body = z.object({ mark: z.enum(["completed", "cancelled", "open"]) }).parse(request.body);
     const rows = await taskRows(eq(tasks.id, params.id));
     const task = rows[0];
     if (!task) throw notFound("task not found");
-    const member = await requireMember(task.workspaceId);
+    const member = await requireMember(task.workspaceId, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     const now = new Date();
     await db
@@ -199,20 +306,26 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.get("/api/chats/:id", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    const chat = await requireChat(params.id);
+    const chat = await requireChat(params.id, user.id);
     const ask = chat.runState === "needs_you" ? await opencode().pendingAsk(chat.opencodeSessionId).catch(() => null) : null;
     return { ...chat, pending: await pendingFor(chat), ask };
   });
 
   app.get("/api/chats/:id/messages", async (request) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const query = z.object({ cursor: z.string().optional() }).parse(request.query);
-    const chat = await requireChat(params.id);
-    return opencode().listMessages(chat.opencodeSessionId, query.cursor);
+    const chat = await requireChat(params.id, user.id);
+    const page = await opencode().listMessages(chat.opencodeSessionId, query.cursor);
+    const plain = JSON.parse(JSON.stringify(page)) as { data?: ListedMessage[] };
+    const presented = await presentMessages(chat.id, plain.data ?? []);
+    return { ...plain, ...presented };
   });
 
   app.post("/api/chats/:id/prompts", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const body = z
       .object({
@@ -222,8 +335,8 @@ export async function registerRoutes(app: FastifyInstance) {
         agents: z.array(z.object({ name: z.string().min(1) })).max(8).optional(),
       })
       .parse(request.body);
-    const chat = await requireChat(params.id);
-    const member = await requireMember(chat.workspaceId);
+    const chat = await requireChat(params.id, user.id);
+    const member = await requireMember(chat.workspaceId, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     if (!runtimeStatus().healthy) return reply.code(502).send({ error: "opencode", tag: "unavailable" });
 
@@ -244,7 +357,7 @@ export async function registerRoutes(app: FastifyInstance) {
         await db.insert(promptAccepts).values({
           id: body.clientId,
           chatId: chat.id,
-          actorId: DEV_USER_ID,
+          actorId: user.id,
           delivery,
           status: "accepted",
         });
@@ -255,7 +368,7 @@ export async function registerRoutes(app: FastifyInstance) {
           sessionID: chat.opencodeSessionId,
           text: body.text,
           clientId: body.clientId,
-          actorId: DEV_USER_ID,
+          actorId: user.id,
           delivery: delivery === "prompt" ? undefined : delivery,
           agents: body.agents,
         });
@@ -301,9 +414,10 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/chats/:id/interrupt", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
-    const chat = await requireChat(params.id);
-    const member = await requireMember(chat.workspaceId);
+    const chat = await requireChat(params.id, user.id);
+    const member = await requireMember(chat.workspaceId, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     if (chat.runState === "needs_you") await opencode().dismissWaits(chat.opencodeSessionId);
     const result = await opencode().interrupt(chat.opencodeSessionId);
@@ -316,6 +430,7 @@ export async function registerRoutes(app: FastifyInstance) {
 
   const answerValue = z.union([z.string().max(10_000), z.number(), z.boolean(), z.array(z.string().max(10_000)).max(32)]);
   app.post("/api/chats/:id/decisions", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const body = z
       .union([
@@ -339,8 +454,8 @@ export async function registerRoutes(app: FastifyInstance) {
         }),
       ])
       .parse(request.body);
-    const chat = await requireChat(params.id);
-    const member = await requireMember(chat.workspaceId);
+    const chat = await requireChat(params.id, user.id);
+    const member = await requireMember(chat.workspaceId, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     if (!runtimeStatus().healthy) return reply.code(502).send({ error: "opencode", tag: "unavailable" });
     try {
@@ -355,10 +470,11 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/chats/:id/agent", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const body = z.object({ agent: z.string().min(1) }).parse(request.body);
-    const chat = await requireChat(params.id);
-    const member = await requireMember(chat.workspaceId);
+    const chat = await requireChat(params.id, user.id);
+    const member = await requireMember(chat.workspaceId, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     await opencode().switchAgent(chat.opencodeSessionId, body.agent);
     await db.update(chats).set({ agent: body.agent, lastEventAt: new Date() }).where(eq(chats.id, chat.id));
@@ -366,10 +482,11 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/chats/:id/model", async (request, reply) => {
+    const user = actor(request);
     const params = z.object({ id: uuid }).parse(request.params);
     const body = z.object({ providerID: z.string().min(1), id: z.string().min(1), variant: z.string().optional() }).parse(request.body);
-    const chat = await requireChat(params.id);
-    const member = await requireMember(chat.workspaceId);
+    const chat = await requireChat(params.id, user.id);
+    const member = await requireMember(chat.workspaceId, user.id);
     if (member.role === "viewer") return reply.code(403).send({ error: "forbidden" });
     await opencode().switchModel(chat.opencodeSessionId, body);
     await db
@@ -379,9 +496,22 @@ export async function registerRoutes(app: FastifyInstance) {
     return reply.code(204).send();
   });
 
-  app.get("/api/ws", { websocket: true }, (socket) => {
-    attachChatSocket(socket);
+  app.get("/api/ws", { websocket: true }, (socket, request) => {
+    const userId = userIdFromCookie(request.headers.cookie);
+    if (!userId) {
+      socket.close(1008, "unauthenticated");
+      return;
+    }
+    attachChatSocket(
+      guardSocket(socket, (chatIds) => chatsVisible(userId, chatIds)),
+    );
   });
+}
+
+function actor(request: FastifyRequest) {
+  const user = signedIn.get(request);
+  if (!user) throw Object.assign(new Error("unauthenticated"), { statusCode: 401 });
+  return user;
 }
 
 function taskRows(where: SQL | undefined) {
@@ -441,12 +571,6 @@ function notFound(message: string) {
   return Object.assign(new Error(message), { statusCode: 404 });
 }
 
-function currentUserScope() {
-  const scopeId = DEV_USER_ID;
-  if (!canReadUserScope(DEV_USER_ID, scopeId)) throw notFound("setting not found");
-  return scopeId;
-}
-
 async function readSettings(scope: SettingScope, scopeId: string, role: string) {
   const visible = visibleKeys(scope, memberRole(role));
   const rows =
@@ -487,8 +611,8 @@ async function pendingFor(chat: { id: string; opencodeSessionId: string }) {
   }
 }
 
-async function requireWorkspace(id: string) {
-  await requireMember(id);
+async function requireWorkspace(id: string, userId: string) {
+  await requireMember(id, userId);
   const rows = await db.select().from(workspaces).where(eq(workspaces.id, id)).limit(1);
   const workspace = rows[0];
   if (!workspace) {
@@ -499,11 +623,11 @@ async function requireWorkspace(id: string) {
   return workspace;
 }
 
-async function requireMember(workspaceId: string) {
+async function requireMember(workspaceId: string, userId: string) {
   const rows = await db
     .select()
     .from(members)
-    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, DEV_USER_ID)))
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)))
     .limit(1);
   const member = rows[0];
   if (!member) {
@@ -514,7 +638,7 @@ async function requireMember(workspaceId: string) {
   return member;
 }
 
-async function requireChat(id: string) {
+async function requireChat(id: string, userId: string) {
   const rows = await db.select().from(chats).where(eq(chats.id, id)).limit(1);
   const chat = rows[0];
   if (!chat) {
@@ -522,8 +646,137 @@ async function requireChat(id: string) {
     (error as { statusCode?: number }).statusCode = 404;
     throw error;
   }
-  await requireMember(chat.workspaceId);
+  await requireMember(chat.workspaceId, userId);
   return chat;
+}
+
+function listMembers(workspaceId: string) {
+  return db
+    .select({
+      userId: users.id,
+      email: users.email,
+      name: users.name,
+      role: members.role,
+    })
+    .from(members)
+    .innerJoin(users, eq(users.id, members.userId))
+    .where(eq(members.workspaceId, workspaceId))
+    .orderBy(asc(members.createdAt), asc(users.email));
+}
+
+async function memberRow(workspaceId: string, userId: string) {
+  const rows = await db
+    .select({ userId: users.id, email: users.email, name: users.name, role: members.role })
+    .from(members)
+    .innerJoin(users, eq(users.id, members.userId))
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+async function ownerCount(workspaceId: string) {
+  const rows = await db
+    .select({ userId: members.userId })
+    .from(members)
+    .where(and(eq(members.workspaceId, workspaceId), eq(members.role, "owner")));
+  return rows.length;
+}
+
+async function presentMessages(chatId: string, data: ListedMessage[]) {
+  const clientIds = data.flatMap((message) =>
+    message.type === "user" && message.metadata?.harborClientId && !message.metadata.actorId ? [message.metadata.harborClientId] : [],
+  );
+  const byClient = new Map<string, string>();
+  if (clientIds.length > 0) {
+    const accepts = await db
+      .select({ id: promptAccepts.id, actorId: promptAccepts.actorId })
+      .from(promptAccepts)
+      .where(and(eq(promptAccepts.chatId, chatId), inArray(promptAccepts.id, clientIds)));
+    for (const row of accepts) byClient.set(row.id, row.actorId);
+  }
+  const filled = data.map((message) => {
+    if (message.type !== "user" || message.metadata?.actorId) return message;
+    const actorId = message.metadata?.harborClientId ? byClient.get(message.metadata.harborClientId) : undefined;
+    if (!actorId) return message;
+    return { ...message, metadata: { ...message.metadata, actorId } };
+  });
+  const ids = [
+    ...new Set(
+      filled.flatMap((message) => {
+        const actorId = message.type === "user" ? message.metadata?.actorId : undefined;
+        return actorId && uuid.safeParse(actorId).success ? [actorId] : [];
+      }),
+    ),
+  ];
+  const people =
+    ids.length === 0
+      ? []
+      : await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, ids));
+  const actors = Object.fromEntries(people.map((person) => [person.id, { id: person.id, name: person.name }]));
+  return { data: filled, actors };
+}
+
+async function chatsVisible(userId: string, chatIds: string[]) {
+  const user = await db.select({ id: users.id }).from(users).where(eq(users.id, userId)).limit(1);
+  if (!user[0]) return false;
+  const ids = [...new Set(chatIds)];
+  if (ids.length === 0) return true;
+  const rows = await db
+    .select({ id: chats.id })
+    .from(chats)
+    .innerJoin(members, and(eq(members.workspaceId, chats.workspaceId), eq(members.userId, userId)))
+    .where(inArray(chats.id, ids));
+  return rows.length === ids.length;
+}
+
+function guardSocket(
+  socket: {
+    bufferedAmount: number;
+    send: (data: string) => void;
+    close: (code?: number, reason?: string) => void;
+    on: (event: "message" | "close", listener: (raw?: unknown) => void) => void;
+  },
+  allow: (chatIds: string[]) => Promise<boolean>,
+) {
+  return {
+    get bufferedAmount() {
+      return socket.bufferedAmount;
+    },
+    send(data: string) {
+      socket.send(data);
+    },
+    close(code?: number, reason?: string) {
+      socket.close(code, reason);
+    },
+    on(event: "message" | "close", listener: (raw?: unknown) => void) {
+      if (event === "close") {
+        socket.on("close", () => listener());
+        return;
+      }
+      socket.on("message", (raw) => {
+        void (async () => {
+          let chatsIds: string[];
+          try {
+            chatsIds = parseHello(raw).chats;
+          } catch {
+            listener(raw);
+            return;
+          }
+          let allowed = false;
+          try {
+            allowed = await allow(chatsIds);
+          } catch {
+            allowed = false;
+          }
+          if (!allowed) {
+            socket.close(1008, "invalid hello");
+            return;
+          }
+          listener(raw);
+        })();
+      });
+    },
+  };
 }
 
 function resolveRoot(input: string) {

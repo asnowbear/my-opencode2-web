@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent }
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { harborApi, type AskField, type Chat, type PendingAsk, type RunState, type TranscriptMessage } from "@/lib/api";
+import { harborApi, type AskField, type Chat, type MemberRole, type PendingAsk, type RunState, type TranscriptMessage } from "@/lib/api";
 import { applyTextFrame, mergeLiveText, type LiveText } from "@/lib/live";
 import { applyLiveTool, toolsInRound, type RoundTool } from "@/lib/tools";
 
@@ -53,6 +53,7 @@ export function WorkspaceScreen() {
   const queryClient = useQueryClient();
   const workspaces = useQuery({ queryKey: ["workspaces"], queryFn: harborApi.workspaces });
   const health = useQuery({ queryKey: ["health"], queryFn: harborApi.health, refetchInterval: 5000 });
+  const me = useQuery({ queryKey: ["me"], queryFn: harborApi.me, retry: false });
   const workspaceId = params.workspaceId ?? workspaces.data?.[0]?.id;
   const chats = useQuery({
     queryKey: ["chats", workspaceId],
@@ -202,19 +203,29 @@ export function WorkspaceScreen() {
 
   if (!workspaces.data) return <main className="grid h-full place-items-center text-sm text-muted-foreground">正在连接 Harbor</main>;
   if (!workspaceId) return <CreateWorkspace />;
+  const workspace = workspaces.data.find((item) => item.id === workspaceId);
+  if (!workspace) return <main className="grid h-full place-items-center text-sm text-muted-foreground">这个工作区不存在，或你不在里面。</main>;
+  const role = workspace.role;
+  const canWrite = role !== "viewer";
 
   const active = chats.data?.find((chat) => chat.id === params.chatId) ?? null;
-  const workspace = workspaces.data.find((item) => item.id === workspaceId);
   const settingsOpen = pathname === `/w/${workspaceId}/settings`;
   const note = workspaceSettings.data?.settings["header.note"].text ?? "";
   const reasoningOpen = userSettings.data?.settings["transcript.reasoning"].open ?? false;
+
+  async function logout() {
+    await harborApi.logout();
+    queryClient.setQueryData(["me"], null);
+    queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== "me" });
+    void navigate({ to: "/" });
+  }
 
   return (
     <div className="grid h-full grid-cols-[260px_minmax(0,1fr)_280px] grid-rows-[48px_minmax(0,1fr)]">
       <header className="col-span-3 flex items-center justify-between gap-3 border-b border-border px-4">
         <div className="flex min-w-0 items-center gap-3">
           <span className="text-sm font-semibold tracking-wide">Harbor</span>
-          <span className="truncate text-xs text-muted-foreground">{workspace?.name}</span>
+          <span className="truncate text-xs text-muted-foreground">{workspace.name}</span>
           {note ? <span className="max-w-xs truncate border-l border-border pl-3 text-xs text-muted-foreground">{note}</span> : null}
           <Link
             to="/w/$workspaceId/settings"
@@ -225,13 +236,20 @@ export function WorkspaceScreen() {
             设置
           </Link>
         </div>
-        <span className="shrink-0 text-xs text-muted-foreground">
-          {health.data?.opencode.healthy ? `OpenCode ${health.data.opencode.version}` : "OpenCode 未就绪"}
-        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="text-xs text-muted-foreground">
+            {health.data?.opencode.healthy ? `OpenCode ${health.data.opencode.version}` : "OpenCode 未就绪"}
+          </span>
+          <span className="text-xs text-muted-foreground">{me.data?.name}</span>
+          <MembersButton workspaceId={workspace.id} role={role} selfId={me.data?.id} />
+          <Button type="button" variant="ghost" size="sm" onClick={() => void logout()}>
+            退出
+          </Button>
+        </div>
       </header>
       <aside className="grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)_minmax(9rem,40%)] overflow-hidden border-r border-border">
         <div className="p-3">
-          <Button className="w-full" onClick={() => createChat.mutate()} disabled={createChat.isPending || !health.data?.opencode.healthy}>
+          <Button className="w-full" onClick={() => createChat.mutate()} disabled={!canWrite || createChat.isPending || !health.data?.opencode.healthy}>
             新建聊天
           </Button>
         </div>
@@ -255,19 +273,27 @@ export function WorkspaceScreen() {
           workspaceId={workspaceId}
           chatId={params.chatId}
           chats={chats.data}
-          canWrite={workspaces.data.find((item) => item.id === workspaceId)?.role !== "viewer"}
+          canWrite={canWrite}
         />
       </aside>
       <section className="min-w-0">
         {settingsOpen ? (
-          <SettingsPage workspaceId={workspaceId} role={workspace?.role ?? "viewer"} />
+          <SettingsPage workspaceId={workspaceId} role={role} />
         ) : active ? (
-          <Conversation key={active.id} chat={active} workspaceId={workspaceId} texts={texts} reasoningOpen={reasoningOpen} />
+          <Conversation
+            key={active.id}
+            chat={active}
+            workspaceId={workspaceId}
+            texts={texts}
+            canWrite={canWrite}
+            sender={me.data?.name ?? ""}
+            reasoningOpen={reasoningOpen}
+          />
         ) : (
           <div className="grid h-full place-items-center text-sm text-muted-foreground">选择一条聊天，或新建一条。</div>
         )}
       </section>
-      <RoundAside chat={active} tools={tools} canWrite={workspaces.data.find((item) => item.id === workspaceId)?.role !== "viewer"} />
+      <RoundAside chat={active} tools={tools} canWrite={canWrite} />
     </div>
   );
 }
@@ -276,11 +302,15 @@ function Conversation({
   chat,
   workspaceId,
   texts,
+  canWrite,
+  sender,
   reasoningOpen,
 }: {
   chat: Chat;
   workspaceId: string;
   texts: Record<string, LiveText>;
+  canWrite: boolean;
+  sender: string;
   reasoningOpen: boolean;
 }) {
   const queryClient = useQueryClient();
@@ -333,8 +363,9 @@ function Conversation({
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex items-center gap-2 border-b border-border px-4 py-2">
         <select
-          className="h-8 rounded-md border border-border bg-background px-2 text-sm"
+          className="h-8 rounded-md border border-border bg-background px-2 text-sm disabled:opacity-50"
           value={chat.agent ?? ""}
+          disabled={!canWrite}
           onChange={(event) => void harborApi.setAgent(chat.id, event.target.value).then(() => queryClient.invalidateQueries({ queryKey: ["chats", workspaceId] }))}
         >
           <option value="" disabled>
@@ -347,8 +378,9 @@ function Conversation({
           ))}
         </select>
         <select
-          className="h-8 max-w-64 rounded-md border border-border bg-background px-2 text-sm"
+          className="h-8 max-w-64 rounded-md border border-border bg-background px-2 text-sm disabled:opacity-50"
           value={chat.modelProvider && chat.modelId ? `${chat.modelProvider}/${chat.modelId}` : ""}
+          disabled={!canWrite}
           onChange={(event) => {
             const [providerID, id] = event.target.value.split("/");
             if (providerID && id) void harborApi.setModel(chat.id, { providerID, id });
@@ -371,6 +403,7 @@ function Conversation({
             <MessageView
               key={message.id}
               message={message}
+              actors={messages.data?.actors}
               live={texts[message.id]?.chatId === chat.id ? texts[message.id] : undefined}
               reasoningOpen={reasoningOpen}
             />
@@ -381,9 +414,12 @@ function Conversation({
               <AssistantBubble key={id} text={value.text} reasoning={value.reasoning} reasoningOpen={reasoningOpen} />
             ))}
           {visiblePending.map((item) => (
-            <div key={item.clientId} className="ml-auto max-w-[80%] rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">
-              {item.text}
-              {item.failed ? <div className="mt-1 text-xs">发送失败</div> : null}
+            <div key={item.clientId} className="ml-auto flex max-w-[80%] flex-col items-end gap-1">
+              {sender ? <div className="text-xs text-muted-foreground">{sender}</div> : null}
+              <div className="rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">
+                {item.text}
+                {item.failed ? <div className="mt-1 text-xs">发送失败</div> : null}
+              </div>
             </div>
           ))}
           <div ref={bottom} />
@@ -408,12 +444,13 @@ function Conversation({
               void send(running ? "steer" : undefined);
             }
           }}
-          placeholder={running ? "Enter 插话，Ctrl/⌘ Enter 排到这轮之后" : "输入消息，Enter 发送"}
+          placeholder={canWrite ? (running ? "Enter 插话，Ctrl/⌘ Enter 排到这轮之后" : "输入消息，Enter 发送") : "只读"}
+          disabled={!canWrite}
           rows={3}
           className="w-full resize-none rounded-md border border-border bg-background px-3 py-2 text-sm outline-none"
         />
         <div className="mt-2 flex justify-end gap-2">
-          {running ? (
+          {running && canWrite ? (
             <Button
               type="button"
               variant="secondary"
@@ -422,7 +459,7 @@ function Conversation({
               停止
             </Button>
           ) : null}
-          <Button type="submit" disabled={!text.trim()}>
+          <Button type="submit" disabled={!canWrite || !text.trim()}>
             发送
           </Button>
         </div>
@@ -431,9 +468,25 @@ function Conversation({
   );
 }
 
-function MessageView({ message, live, reasoningOpen }: { message: TranscriptMessage; live?: LiveText; reasoningOpen: boolean }) {
+function MessageView({
+  message,
+  live,
+  actors,
+  reasoningOpen,
+}: {
+  message: TranscriptMessage;
+  live?: LiveText;
+  actors?: Record<string, { id: string; name: string }>;
+  reasoningOpen: boolean;
+}) {
   if (message.type === "user") {
-    return <div className="ml-auto max-w-[80%] rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">{message.text}</div>;
+    const name = message.metadata?.actorId ? actors?.[message.metadata.actorId]?.name : undefined;
+    return (
+      <div className="ml-auto flex max-w-[80%] flex-col items-end gap-1">
+        {name ? <div className="text-xs text-muted-foreground">{name}</div> : null}
+        <div className="rounded-2xl bg-primary px-3 py-2 text-sm text-primary-foreground">{message.text}</div>
+      </div>
+    );
   }
   if (message.type === "assistant") {
     const storedText = message.content?.filter((part) => part.type === "text").map((part) => part.text ?? "").join("") ?? "";
@@ -931,6 +984,182 @@ function collectAnswer(fields: AskField[], selected: Record<string, string | str
     else if (typeof selected[field.key] === "string" && selected[field.key]) answer[field.key] = selected[field.key];
   }
   return answer;
+}
+
+const roleLabel: Record<MemberRole, string> = {
+  owner: "所有者",
+  editor: "可编辑",
+  viewer: "只读",
+};
+
+function MembersButton({ workspaceId, role, selfId }: { workspaceId: string; role: MemberRole; selfId?: string }) {
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const members = useQuery({ queryKey: ["members", workspaceId], queryFn: () => harborApi.members(workspaceId), enabled: open });
+  const [email, setEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<MemberRole>("editor");
+  const [error, setError] = useState<string | null>(null);
+  const invite = useMutation({
+    mutationFn: () => harborApi.invite(workspaceId, email.trim(), inviteRole),
+    onSuccess: async () => {
+      setEmail("");
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["members", workspaceId] });
+    },
+    onError: (reason: Error) => setError(memberError(reason)),
+  });
+  const change = useMutation({
+    mutationFn: (input: { userId: string; role: MemberRole }) => harborApi.setRole(workspaceId, input.userId, input.role),
+    onSuccess: async () => {
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["members", workspaceId] });
+    },
+    onError: async (reason: Error) => {
+      setError(memberError(reason));
+      await queryClient.invalidateQueries({ queryKey: ["members", workspaceId] });
+    },
+  });
+  const remove = useMutation({
+    mutationFn: (userId: string) => harborApi.removeMember(workspaceId, userId),
+    onSuccess: async () => {
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["members", workspaceId] });
+      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+    },
+    onError: (reason: Error) => setError(memberError(reason)),
+  });
+  return (
+    <div className="relative">
+      <Button type="button" variant="ghost" size="sm" onClick={() => setOpen((value) => !value)}>
+        成员
+      </Button>
+      {open ? (
+        <div className="absolute right-0 top-9 z-20 w-80 rounded-md border border-border bg-background p-3 shadow-lg">
+          <div className="mb-2 text-sm font-medium">成员</div>
+          <ul className="max-h-64 space-y-2 overflow-auto">
+            {members.data?.map((member) => (
+              <li key={member.userId} className="flex items-center gap-2 text-sm">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate">{member.name}</div>
+                  <div className="truncate text-xs text-muted-foreground">{member.email}</div>
+                </div>
+                {role === "owner" && member.userId !== selfId ? (
+                  <select
+                    className="h-8 rounded-md border border-border bg-background px-1 text-xs"
+                    value={member.role}
+                    onChange={(event) => change.mutate({ userId: member.userId, role: event.target.value as MemberRole })}
+                  >
+                    <option value="owner">所有者</option>
+                    <option value="editor">可编辑</option>
+                    <option value="viewer">只读</option>
+                  </select>
+                ) : (
+                  <span className="shrink-0 text-xs text-muted-foreground">{roleLabel[member.role]}</span>
+                )}
+                {role === "owner" && member.userId !== selfId ? (
+                  <Button type="button" variant="ghost" size="sm" onClick={() => remove.mutate(member.userId)}>
+                    移出
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+          {role === "owner" ? (
+            <form
+              className="mt-3 space-y-2 border-t border-border pt-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!email.trim()) return;
+                invite.mutate();
+              }}
+            >
+              <input
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-sm"
+                placeholder="邮箱"
+                type="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+              />
+              <div className="flex gap-2">
+                <select
+                  className="h-8 flex-1 rounded-md border border-border bg-background px-2 text-sm"
+                  value={inviteRole}
+                  onChange={(event) => setInviteRole(event.target.value as MemberRole)}
+                >
+                  <option value="editor">可编辑</option>
+                  <option value="viewer">只读</option>
+                  <option value="owner">所有者</option>
+                </select>
+                <Button type="submit" size="sm" disabled={invite.isPending || !email.trim()}>
+                  邀请
+                </Button>
+              </div>
+            </form>
+          ) : (
+            <p className="mt-3 text-xs text-muted-foreground">只有所有者能邀请和改角色。</p>
+          )}
+          {error ? <p className="mt-2 text-xs text-destructive">{error}</p> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function memberError(error: Error) {
+  if (error.message === "already_member") return "已经是成员";
+  if (error.message === "last_owner") return "至少留一个所有者";
+  if (error.message === "forbidden") return "没有权限";
+  if (error.message === "invalid_request") return "请检查邮箱";
+  return "没有记下";
+}
+
+export function LoginScreen() {
+  const queryClient = useQueryClient();
+  const [email, setEmail] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const login = useMutation({
+    mutationFn: () => harborApi.login(email.trim(), name.trim() || undefined),
+    onSuccess: async () => {
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+    },
+    onError: () => setError("没有登录"),
+  });
+  return (
+    <main className="grid h-full place-items-center">
+      <form
+        className="w-full max-w-md space-y-3 rounded-lg border border-border p-6"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setError(null);
+          login.mutate();
+        }}
+      >
+        <h1 className="text-lg font-semibold">登录 Harbor</h1>
+        <p className="text-sm text-muted-foreground">用邮箱认出你是谁。第一次使用这个邮箱会建一个用户。Harbor 不保存密码。</p>
+        <input
+          className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm"
+          type="email"
+          placeholder="邮箱"
+          autoComplete="email"
+          value={email}
+          onChange={(event) => setEmail(event.target.value)}
+        />
+        <input
+          className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm"
+          placeholder="名字，第一次使用时填写"
+          autoComplete="name"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+        <Button type="submit" disabled={login.isPending || !email.trim()}>
+          登录
+        </Button>
+      </form>
+    </main>
+  );
 }
 
 function CreateWorkspace() {

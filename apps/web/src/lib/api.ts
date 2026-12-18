@@ -27,7 +27,7 @@ export type Workspace = {
   name: string;
   slug: string;
   rootPath: string;
-  role: string;
+  role: MemberRole;
 };
 
 export type TaskMark = "completed" | "cancelled" | null;
@@ -70,21 +70,30 @@ export type PendingPrompt = {
 
 export type Part = { type: string; text?: string; name?: string; id?: string; state?: { status?: string } };
 
+export type User = { id: string; email: string; name: string };
+
+export type MemberRole = "owner" | "editor" | "viewer";
+
+export type Member = { userId: string; email: string; name: string; role: MemberRole };
+
 export type TranscriptMessage = {
   id: string;
   type: string;
   text?: string;
   content?: Part[];
-  metadata?: { harborClientId?: string };
+  metadata?: { harborClientId?: string; actorId?: string };
   agent?: string;
   previous?: string;
   model?: { id?: string; providerID?: string };
 };
 
+export type Transcript = { data: TranscriptMessage[]; actors?: Record<string, { id: string; name: string }> };
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+    credentials: "same-origin",
+    headers: { ...(init?.body ? { "content-type": "application/json" } : {}), ...(init?.headers ?? {}) },
   });
   if (response.status === 204) return undefined as T;
   const body = await response.json().catch(() => ({}));
@@ -108,7 +117,18 @@ export type WorkspaceSettings = {
 
 export const harborApi = {
   health: () => api<{ opencode: { healthy: boolean; version: string | null; lastError: string | null } }>("/api/health"),
+  me: () => api<User>("/api/me"),
+  login: (email: string, name?: string) =>
+    api<User>("/api/login", { method: "POST", body: JSON.stringify({ email, name: name?.trim() || undefined }) }),
+  logout: () => api<void>("/api/logout", { method: "POST", body: "{}" }),
   workspaces: () => api<Workspace[]>("/api/workspaces"),
+  members: (workspaceId: string) => api<Member[]>(`/api/workspaces/${workspaceId}/members`),
+  invite: (workspaceId: string, email: string, role: MemberRole) =>
+    api<Member>(`/api/workspaces/${workspaceId}/members`, { method: "POST", body: JSON.stringify({ email, role }) }),
+  setRole: (workspaceId: string, userId: string, role: MemberRole) =>
+    api<Member>(`/api/workspaces/${workspaceId}/members/${userId}`, { method: "POST", body: JSON.stringify({ role }) }),
+  removeMember: (workspaceId: string, userId: string) =>
+    api<void>(`/api/workspaces/${workspaceId}/members/${userId}`, { method: "DELETE" }),
   createWorkspace: (name: string, rootPath: string) =>
     api<Workspace>("/api/workspaces", { method: "POST", body: JSON.stringify({ name, rootPath }) }),
   chats: (workspaceId: string) => api<Chat[]>(`/api/workspaces/${workspaceId}/chats`),
@@ -119,7 +139,7 @@ export const harborApi = {
     api<Task>(`/api/tasks/${taskId}/mark`, { method: "POST", body: JSON.stringify({ mark }) }),
   createChat: (workspaceId: string) => api<Chat>(`/api/workspaces/${workspaceId}/chats`, { method: "POST", body: "{}" }),
   chat: (chatId: string) => api<Chat & { pending: PendingPrompt[]; ask: PendingAsk | null }>(`/api/chats/${chatId}`),
-  messages: (chatId: string) => api<{ data: TranscriptMessage[] }>(`/api/chats/${chatId}/messages`),
+  messages: (chatId: string) => api<Transcript>(`/api/chats/${chatId}/messages`),
   agents: (workspaceId: string) => api<{ id: string; name: string; description: string | null }[]>(`/api/workspaces/${workspaceId}/agents`),
   models: (workspaceId: string) => api<{ id: string; providerID: string; name: string }[]>(`/api/workspaces/${workspaceId}/models`),
   prompt: (chatId: string, body: { clientId: string; text: string; delivery?: "steer" | "queue" }) =>
